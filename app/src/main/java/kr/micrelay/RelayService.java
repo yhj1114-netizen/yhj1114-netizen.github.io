@@ -40,6 +40,7 @@ public class RelayService extends Service {
     /** 자동 음소거(노이즈 게이트): 말소리가 기준보다 클 때만 소리를 통과시킨다 */
     public static volatile boolean gateOn = true;
     public static volatile float gateThreshold = 600f;  // 입력 크기 기준 (RMS, 16bit)
+    public static volatile int holdMs = 800;            // 조용해진 뒤 열어두는 시간
     public static volatile float inputLevel = 0f;       // 화면 표시용 현재 입력 크기
     public static volatile boolean gateOpen = false;    // 화면 표시용 현재 통과 여부
 
@@ -155,7 +156,7 @@ public class RelayService extends Service {
         float alpha = rc / (rc + dt);
         float prevIn = 0f, prevOut = 0f;
 
-        // 게이트: 기준을 넘으면 바로 열고, 조용해진 뒤 0.8초 기다렸다가 부드럽게 닫는다
+        // 게이트: 기준을 넘으면 바로 열고, 조용해진 뒤 유지 시간만큼 기다렸다가 부드럽게 닫는다
         long holdUntil = 0;
         float gateGain = 0f;
         final float attackStep = 1f / (SAMPLE_RATE * 0.01f);   // 10ms 만에 열림
@@ -199,7 +200,7 @@ public class RelayService extends Service {
                 inputLevel = rms;
                 long now = System.currentTimeMillis();
                 boolean gating = gateOn;
-                if (!gating || rms >= gateThreshold) holdUntil = now + 800;
+                if (!gating || rms >= gateThreshold) holdUntil = now + holdMs;
                 boolean open = now < holdUntil;
                 gateOpen = open;
 

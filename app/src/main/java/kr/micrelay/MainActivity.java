@@ -34,7 +34,7 @@ public class MainActivity extends Activity {
     private Spinner micSpinner, outSpinner;
     private final List<AudioDeviceInfo> outs = new ArrayList<>();
     private boolean loading = false;
-    private TextView status, gainLabel, gateLabel, meter;
+    private TextView status, gainLabel, gateLabel, holdLabel, meter;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private Button startBtn;
     private final List<AudioDeviceInfo> mics = new ArrayList<>();
@@ -136,6 +136,22 @@ public class MainActivity extends Activity {
         });
         root.addView(gateBar, full());
 
+        holdLabel = label("");
+        root.addView(holdLabel);
+        SeekBar holdBar = new SeekBar(this);
+        holdBar.setMax(28); // 0.2초 ~ 3.0초 (0.1초 단위)
+        holdBar.setProgress(Math.round((RelayService.holdMs - 200) / 100f));
+        updateHoldLabel();
+        holdBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar s, int p, boolean u) {
+                RelayService.holdMs = 200 + p * 100;
+                updateHoldLabel();
+            }
+            public void onStartTrackingTouch(SeekBar s) { }
+            public void onStopTrackingTouch(SeekBar s) { }
+        });
+        root.addView(holdBar, full());
+
         meter = new TextView(this);
         meter.setTextSize(15);
         meter.setPadding(0, dp(4), 0, 0);
@@ -162,7 +178,8 @@ public class MainActivity extends Activity {
 
         TextView gateHelp = new TextView(this);
         gateHelp.setText("\n자동 음소거 기준 맞추는 법: 시작한 뒤 조용히 있을 때 '현재 입력' 숫자를 보고, "
-                + "기준을 그보다 조금 높게 올리세요. 바람이 셀 때 계속 열리면 기준을 더 올리면 돼요.");
+                + "기준을 그보다 조금 높게 올리세요. 바람이 셀 때 계속 열리면 기준을 더 올리면 돼요.\n"
+                + "유지 시간: 말이 중간에 끊기면 늘리고, 말이 끝난 뒤 바람 소리가 오래 들리면 줄이세요.");
         gateHelp.setTextSize(13);
         root.addView(gateHelp);
 
@@ -319,6 +336,11 @@ public class MainActivity extends Activity {
     protected void onStop() {
         ui.removeCallbacks(tick);
         super.onStop();
+    }
+
+    private void updateHoldLabel() {
+        holdLabel.setText(String.format("유지 시간: %.1f초  (조용해진 뒤 열어두는 시간)",
+                RelayService.holdMs / 1000f));
     }
 
     private void updateGateLabel() {
