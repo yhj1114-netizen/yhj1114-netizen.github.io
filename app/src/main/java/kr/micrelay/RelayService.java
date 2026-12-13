@@ -37,6 +37,12 @@ public class RelayService extends Service {
     public static volatile int inDeviceId = -1;
     public static volatile int outDeviceId = -1;
 
+    /** 자동 음소거(노이즈 게이트): 말소리가 기준보다 클 때만 소리를 통과시킨다 */
+    public static volatile boolean gateOn = true;
+    public static volatile float gateThreshold = 600f;  // 입력 크기 기준 (RMS, 16bit)
+    public static volatile float inputLevel = 0f;       // 화면 표시용 현재 입력 크기
+    public static volatile boolean gateOpen = false;    // 화면 표시용 현재 통과 여부
+
     private static final int SAMPLE_RATE = 48000;
     private static final String CHANNEL_ID = "relay";
 
@@ -149,6 +155,12 @@ public class RelayService extends Service {
         float alpha = rc / (rc + dt);
         float prevIn = 0f, prevOut = 0f;
 
+        // 게이트: 기준을 넘으면 바로 열고, 조용해진 뒤 0.8초 기다렸다가 부드럽게 닫는다
+        long holdUntil = 0;
+        float gateGain = 0f;
+        final float attackStep = 1f / (SAMPLE_RATE * 0.01f);   // 10ms 만에 열림
+        final float releaseStep = 1f / (SAMPLE_RATE * 0.15f);  // 150ms 동안 닫힘
+
         try {
             rec.startRecording();
             track.play();
@@ -166,6 +178,10 @@ public class RelayService extends Service {
                 if (n <= 0) continue;
                 float g = gain;
                 boolean hp = windCut;
+
+                // 1) 바람 소리 필터
+                float[] f = new float[n];
+                double sum = 0;
                 for (int i = 0; i < n; i++) {
                     float x = buf[i];
                     float y = x;
@@ -174,7 +190,24 @@ public class RelayService extends Service {
                         prevIn = x;
                         prevOut = y;
                     }
-                    y *= g;
+                    f[i] = y;
+                    sum += (double) y * y;
+                }
+
+                // 2) 입력 크기 측정과 게이트 판단
+                float rms = (float) Math.sqrt(sum / n);
+                inputLevel = rms;
+                long now = System.currentTimeMillis();
+                boolean gating = gateOn;
+                if (!gating || rms >= gateThreshold) holdUntil = now + 800;
+                boolean open = now < holdUntil;
+                gateOpen = open;
+
+                // 3) 게이트 적용 + 소리 키우기
+                for (int i = 0; i < n; i++) {
+                    if (open) gateGain = Math.min(1f, gateGain + attackStep);
+                    else gateGain = Math.max(0f, gateGain - releaseStep);
+                    float y = f[i] * gateGain * g;
                     if (y > 32767f) y = 32767f;
                     if (y < -32768f) y = -32768f;
                     buf[i] = (short) y;

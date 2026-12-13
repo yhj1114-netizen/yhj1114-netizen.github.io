@@ -11,6 +11,8 @@ import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -32,7 +34,8 @@ public class MainActivity extends Activity {
     private Spinner micSpinner, outSpinner;
     private final List<AudioDeviceInfo> outs = new ArrayList<>();
     private boolean loading = false;
-    private TextView status, gainLabel;
+    private TextView status, gainLabel, gateLabel, meter;
+    private final Handler ui = new Handler(Looper.getMainLooper());
     private Button startBtn;
     private final List<AudioDeviceInfo> mics = new ArrayList<>();
 
@@ -110,6 +113,34 @@ public class MainActivity extends Activity {
         wind.setOnCheckedChangeListener((c, on) -> RelayService.windCut = on);
         root.addView(wind);
 
+        CheckBox gate = new CheckBox(this);
+        gate.setText("자동 음소거 (말할 때만 들리게)");
+        gate.setTextSize(16);
+        gate.setChecked(RelayService.gateOn);
+        gate.setOnCheckedChangeListener((c, on) -> RelayService.gateOn = on);
+        root.addView(gate);
+
+        gateLabel = label("");
+        root.addView(gateLabel);
+        SeekBar gateBar = new SeekBar(this);
+        gateBar.setMax(100); // 기준 100 ~ 5100
+        gateBar.setProgress(Math.round((RelayService.gateThreshold - 100f) / 50f));
+        updateGateLabel();
+        gateBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar s, int p, boolean u) {
+                RelayService.gateThreshold = 100f + p * 50f;
+                updateGateLabel();
+            }
+            public void onStartTrackingTouch(SeekBar s) { }
+            public void onStopTrackingTouch(SeekBar s) { }
+        });
+        root.addView(gateBar, full());
+
+        meter = new TextView(this);
+        meter.setTextSize(15);
+        meter.setPadding(0, dp(4), 0, 0);
+        root.addView(meter);
+
         startBtn = new Button(this);
         startBtn.setTextSize(20);
         startBtn.setOnClickListener(v -> toggle());
@@ -128,6 +159,12 @@ public class MainActivity extends Activity {
                 + "송신기를 손가락으로 톡톡 두드려서 이어폰에 소리가 나면 무선 마이크가 제대로 잡힌 거예요.");
         note.setTextSize(13);
         root.addView(note);
+
+        TextView gateHelp = new TextView(this);
+        gateHelp.setText("\n자동 음소거 기준 맞추는 법: 시작한 뒤 조용히 있을 때 '현재 입력' 숫자를 보고, "
+                + "기준을 그보다 조금 높게 올리세요. 바람이 셀 때 계속 열리면 기준을 더 올리면 돼요.");
+        gateHelp.setTextSize(13);
+        root.addView(gateHelp);
 
         ScrollView sv = new ScrollView(this);
         sv.addView(root);
@@ -256,6 +293,37 @@ public class MainActivity extends Activity {
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             p.add(Manifest.permission.POST_NOTIFICATIONS);
         if (!p.isEmpty()) requestPermissions(p.toArray(new String[0]), 10);
+    }
+
+    private final Runnable tick = new Runnable() {
+        public void run() {
+            if (RelayService.running) {
+                int lv = Math.round(RelayService.inputLevel);
+                String state = !RelayService.gateOn ? "항상 켜짐"
+                        : (RelayService.gateOpen ? "말소리 → 들림" : "조용함 → 음소거");
+                meter.setText("현재 입력: " + lv + "   (" + state + ")");
+            } else {
+                meter.setText("현재 입력: 시작하면 표시돼요");
+            }
+            ui.postDelayed(this, 200);
+        }
+    };
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        ui.post(tick);
+    }
+
+    @Override
+    protected void onStop() {
+        ui.removeCallbacks(tick);
+        super.onStop();
+    }
+
+    private void updateGateLabel() {
+        gateLabel.setText("자동 음소거 기준: " + Math.round(RelayService.gateThreshold)
+                + "  (높을수록 큰 소리만 통과)");
     }
 
     private void updateGainLabel() {
