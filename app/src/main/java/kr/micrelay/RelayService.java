@@ -33,6 +33,9 @@ public class RelayService extends Service {
     public static volatile float gain = 2.0f;          // 소리 키우기 배율
     public static volatile boolean windCut = true;     // 저음(바람 소리) 줄이기
     public static volatile boolean running = false;
+    /** 화면에서 고른 입력/출력 장치 (-1 = 자동). 실행 중에 바꿔도 바로 반영된다 */
+    public static volatile int inDeviceId = -1;
+    public static volatile int outDeviceId = -1;
 
     private static final int SAMPLE_RATE = 48000;
     private static final String CHANNEL_ID = "relay";
@@ -48,10 +51,12 @@ public class RelayService extends Service {
         }
         startAsForeground();
 
-        int deviceId = intent != null ? intent.getIntExtra(EXTRA_DEVICE_ID, -1) : -1;
+        if (intent != null && intent.hasExtra(EXTRA_DEVICE_ID)) {
+            inDeviceId = intent.getIntExtra(EXTRA_DEVICE_ID, -1);
+        }
         if (worker == null) {
             running = true;
-            worker = new Thread(() -> relayLoop(deviceId), "relay");
+            worker = new Thread(this::relayLoop, "relay");
             worker.start();
         }
         return START_STICKY;
@@ -88,7 +93,16 @@ public class RelayService extends Service {
         wakeLock.acquire(12 * 60 * 60 * 1000L); // 최대 12시간
     }
 
-    private void relayLoop(int deviceId) {
+    private AudioDeviceInfo findDevice(int id, int flag) {
+        if (id == -1) return null;
+        AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        for (AudioDeviceInfo d : am.getDevices(flag)) {
+            if (d.getId() == id) return d;
+        }
+        return null;
+    }
+
+    private void relayLoop() {
         int inMin = AudioRecord.getMinBufferSize(SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         int outMin = AudioTrack.getMinBufferSize(SAMPLE_RATE,
@@ -104,15 +118,8 @@ public class RelayService extends Service {
         }
 
         // 고른 마이크(USB 수신기 등)를 우선 입력으로 지정
-        if (deviceId != -1) {
-            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-            for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
-                if (d.getId() == deviceId) {
-                    rec.setPreferredDevice(d);
-                    break;
-                }
-            }
-        }
+        int appliedIn = inDeviceId;
+        rec.setPreferredDevice(findDevice(appliedIn, AudioManager.GET_DEVICES_INPUTS));
 
         // 음악(미디어)으로 재생해야 블루투스 이어폰이 통화 모드로 바뀌지 않는다
         AudioTrack track = new AudioTrack.Builder()
@@ -130,6 +137,10 @@ public class RelayService extends Service {
                 .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 .build();
 
+        // 고른 출력 장치(블루투스 이어폰, 스피커 등)로 지정
+        int appliedOut = outDeviceId;
+        track.setPreferredDevice(findDevice(appliedOut, AudioManager.GET_DEVICES_OUTPUTS));
+
         short[] buf = new short[Math.max(inMin / 2, 480)];
 
         // 약 200Hz 아래(바람 '웅' 소리)를 깎는 간단한 하이패스 필터
@@ -142,6 +153,15 @@ public class RelayService extends Service {
             rec.startRecording();
             track.play();
             while (running) {
+                // 실행 중에 화면에서 입력/출력을 바꾸면 바로 반영
+                if (appliedIn != inDeviceId) {
+                    appliedIn = inDeviceId;
+                    rec.setPreferredDevice(findDevice(appliedIn, AudioManager.GET_DEVICES_INPUTS));
+                }
+                if (appliedOut != outDeviceId) {
+                    appliedOut = outDeviceId;
+                    track.setPreferredDevice(findDevice(appliedOut, AudioManager.GET_DEVICES_OUTPUTS));
+                }
                 int n = rec.read(buf, 0, buf.length);
                 if (n <= 0) continue;
                 float g = gain;

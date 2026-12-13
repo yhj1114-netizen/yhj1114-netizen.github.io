@@ -32,6 +32,6 @@ jobs:
         with:
           tag_name: micrelay-latest
           name: MicRelay (마이크 릴레이)
-          body: 휴대폰에서 아래 MicRelay.apk를 눌러 내려받아 설치하세요.
+          body: 휴대폰에서 아래 MicRelay.apk를 눌러 내려받아 설치하세요. (v1.1 출력 장치 선택 추가)
           prerelease: true
           files: MicRelay.apk

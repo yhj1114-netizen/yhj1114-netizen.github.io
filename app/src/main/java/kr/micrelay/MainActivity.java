@@ -6,6 +6,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
+import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.os.Build;
@@ -13,6 +14,7 @@ import android.os.Bundle;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -27,7 +29,9 @@ import java.util.List;
 
 public class MainActivity extends Activity {
 
-    private Spinner micSpinner;
+    private Spinner micSpinner, outSpinner;
+    private final List<AudioDeviceInfo> outs = new ArrayList<>();
+    private boolean loading = false;
     private TextView status, gainLabel;
     private Button startBtn;
     private final List<AudioDeviceInfo> mics = new ArrayList<>();
@@ -50,7 +54,7 @@ public class MainActivity extends Activity {
         TextView help = new TextView(this);
         help.setText("아이 옷깃의 무선 마이크 소리를 블루투스 이어폰으로 들려줘요.\n"
                 + "1) 블루투스 이어폰 연결  2) 무선 마이크 수신기를 폰에 꽂기\n"
-                + "3) 아래에서 마이크 고르기  4) 시작");
+                + "3) 아래에서 마이크와 출력 장치 고르기  4) 시작");
         help.setTextSize(15);
         help.setPadding(0, dp(8), 0, dp(16));
         root.addView(help);
@@ -59,8 +63,27 @@ public class MainActivity extends Activity {
         micSpinner = new Spinner(this);
         root.addView(micSpinner, full());
 
+        root.addView(label("소리 출력 장치"));
+        outSpinner = new Spinner(this);
+        root.addView(outSpinner, full());
+
+        micSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                if (loading) return;
+                RelayService.inDeviceId = (pos > 0 && pos - 1 < mics.size()) ? mics.get(pos - 1).getId() : -1;
+            }
+            public void onNothingSelected(AdapterView<?> p) { }
+        });
+        outSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                if (loading) return;
+                RelayService.outDeviceId = (pos > 0 && pos - 1 < outs.size()) ? outs.get(pos - 1).getId() : -1;
+            }
+            public void onNothingSelected(AdapterView<?> p) { }
+        });
+
         Button refresh = new Button(this);
-        refresh.setText("마이크 목록 새로고침");
+        refresh.setText("장치 목록 새로고침");
         refresh.setOnClickListener(v -> loadMics());
         root.addView(refresh, full());
 
@@ -113,6 +136,13 @@ public class MainActivity extends Activity {
         askPermissions();
         loadMics();
         refreshButton();
+
+        // 이어폰을 연결하거나 수신기를 꽂으면 목록을 자동으로 갱신
+        AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        am.registerAudioDeviceCallback(new AudioDeviceCallback() {
+            public void onAudioDevicesAdded(AudioDeviceInfo[] d) { loadMics(); }
+            public void onAudioDevicesRemoved(AudioDeviceInfo[] d) { loadMics(); }
+        }, null);
     }
 
     @Override
@@ -131,10 +161,7 @@ public class MainActivity extends Activity {
                 status.setText("마이크 권한을 허용해 주세요");
                 return;
             }
-            int id = -1;
-            int pos = micSpinner.getSelectedItemPosition();
-            if (pos > 0 && pos - 1 < mics.size()) id = mics.get(pos - 1).getId();
-            Intent i = new Intent(this, RelayService.class).putExtra(RelayService.EXTRA_DEVICE_ID, id);
+            Intent i = new Intent(this, RelayService.class);
             startForegroundService(i);
             RelayService.running = true;
         }
@@ -148,22 +175,64 @@ public class MainActivity extends Activity {
     }
 
     private void loadMics() {
+        loading = true;
         AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+
+        // 입력 목록
         mics.clear();
         List<String> names = new ArrayList<>();
         names.add("자동 (폰이 정한 기본 마이크)");
-        int usbIndex = -1;
+        int inSel = 0, usbIndex = -1;
         for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
             String type = typeName(d.getType());
             if (type == null) continue;
             mics.add(d);
             names.add(type + " - " + d.getProductName());
+            if (d.getId() == RelayService.inDeviceId) inSel = names.size() - 1;
             if (usbIndex < 0 && isUsb(d.getType())) usbIndex = names.size() - 1;
         }
-        ArrayAdapter<String> ad = new ArrayAdapter<>(this,
-                android.R.layout.simple_spinner_dropdown_item, names);
-        micSpinner.setAdapter(ad);
-        if (usbIndex > 0) micSpinner.setSelection(usbIndex); // USB 마이크가 있으면 자동 선택
+        if (inSel == 0 && usbIndex > 0) inSel = usbIndex; // USB 마이크가 있으면 자동 선택
+        micSpinner.setAdapter(new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_dropdown_item, names));
+        micSpinner.setSelection(inSel);
+        RelayService.inDeviceId = inSel > 0 ? mics.get(inSel - 1).getId() : -1;
+
+        // 출력 목록
+        outs.clear();
+        List<String> outNames = new ArrayList<>();
+        outNames.add("자동 (폰이 정한 기본 출력)");
+        int outSel = 0, btIndex = -1;
+        for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+            String type = outTypeName(d.getType());
+            if (type == null) continue;
+            outs.add(d);
+            outNames.add(type + " - " + d.getProductName());
+            if (d.getId() == RelayService.outDeviceId) outSel = outNames.size() - 1;
+            if (btIndex < 0 && isBtOut(d.getType())) btIndex = outNames.size() - 1;
+        }
+        if (outSel == 0 && btIndex > 0) outSel = btIndex; // 블루투스 이어폰이 있으면 자동 선택
+        outSpinner.setAdapter(new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_dropdown_item, outNames));
+        outSpinner.setSelection(outSel);
+        RelayService.outDeviceId = outSel > 0 ? outs.get(outSel - 1).getId() : -1;
+
+        micSpinner.post(() -> loading = false);
+    }
+
+    private static boolean isBtOut(int t) {
+        return t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                || (Build.VERSION.SDK_INT >= 31 && t == AudioDeviceInfo.TYPE_BLE_HEADSET);
+    }
+
+    private static String outTypeName(int t) {
+        if (t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) return "블루투스 이어폰/스피커";
+        if (Build.VERSION.SDK_INT >= 31 && t == AudioDeviceInfo.TYPE_BLE_HEADSET) return "블루투스 이어폰(LE)";
+        if (Build.VERSION.SDK_INT >= 31 && t == AudioDeviceInfo.TYPE_BLE_SPEAKER) return "블루투스 스피커(LE)";
+        if (t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES || t == AudioDeviceInfo.TYPE_WIRED_HEADSET) return "유선 이어폰";
+        if (t == AudioDeviceInfo.TYPE_USB_HEADSET || t == AudioDeviceInfo.TYPE_USB_DEVICE) return "USB 오디오";
+        if (t == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) return "폰 스피커";
+        if (t == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) return "폰 수화부(귀에 대는 곳)";
+        return null;
     }
 
     private static boolean isUsb(int t) {
