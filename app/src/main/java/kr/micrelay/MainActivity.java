@@ -236,7 +236,7 @@ public class MainActivity extends Activity {
         mics.clear();
         List<String> names = new ArrayList<>();
         names.add("자동 (폰이 정한 기본 마이크)");
-        int inSel = 0, usbIndex = -1;
+        int inSel = 0, usbIndex = -1, btMicIndex = -1;
         for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
             String type = typeName(d.getType());
             if (type == null) continue;
@@ -244,8 +244,10 @@ public class MainActivity extends Activity {
             names.add(type + " - " + d.getProductName());
             if (d.getId() == RelayService.inDeviceId) inSel = names.size() - 1;
             if (usbIndex < 0 && isUsb(d.getType())) usbIndex = names.size() - 1;
+            if (btMicIndex < 0 && isBtMic(d.getType())) btMicIndex = names.size() - 1;
         }
-        if (inSel == 0 && usbIndex > 0) inSel = usbIndex; // USB 마이크가 있으면 자동 선택
+        if (inSel == 0 && usbIndex > 0) inSel = usbIndex;      // USB 마이크가 있으면 자동 선택
+        if (inSel == 0 && btMicIndex > 0) inSel = btMicIndex;  // 없으면 블루투스 이어폰 마이크
         micSpinner.setAdapter(new ArrayAdapter<>(this,
                 android.R.layout.simple_spinner_dropdown_item, names));
         micSpinner.setSelection(inSel);
@@ -298,8 +300,14 @@ public class MainActivity extends Activity {
         if (isUsb(t)) return "USB 마이크 (무선 마이크 수신기)";
         if (t == AudioDeviceInfo.TYPE_BUILTIN_MIC) return "폰 내장 마이크";
         if (t == AudioDeviceInfo.TYPE_WIRED_HEADSET) return "유선 이어폰 마이크";
-        if (t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) return "블루투스 마이크(통화 모드)";
+        if (t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) return "블루투스 이어폰 마이크(통화 모드)";
+        if (Build.VERSION.SDK_INT >= 31 && t == AudioDeviceInfo.TYPE_BLE_HEADSET) return "블루투스 이어폰 마이크(LE)";
         return null;
+    }
+
+    static boolean isBtMic(int t) {
+        return t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                || (Build.VERSION.SDK_INT >= 31 && t == AudioDeviceInfo.TYPE_BLE_HEADSET);
     }
 
     private void askPermissions() {
@@ -318,7 +326,7 @@ public class MainActivity extends Activity {
                 int lv = Math.round(RelayService.inputLevel);
                 String state = !RelayService.gateOn ? "항상 켜짐"
                         : (RelayService.gateOpen ? "말소리 → 들림" : "조용함 → 음소거");
-                meter.setText("현재 입력: " + lv + "   (" + state + ")");
+                meter.setText("현재 입력: " + lv + "   (" + state + ")\n연결 상태: " + RelayService.routeInfo);
             } else {
                 meter.setText("현재 입력: 시작하면 표시돼요");
             }

@@ -109,7 +109,75 @@ public class RelayService extends Service {
         return null;
     }
 
+    /** 화면 표시용: 지금 어떤 경로로 연결됐는지 */
+    public static volatile String routeInfo = "";
+
+    private static boolean isBtMic(AudioDeviceInfo d) {
+        if (d == null) return false;
+        int t = d.getType();
+        return t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                || (Build.VERSION.SDK_INT >= 31 && t == AudioDeviceInfo.TYPE_BLE_HEADSET);
+    }
+
+    /**
+     * 블루투스 이어폰 마이크는 '통화 연결(SCO / LE 통화)'을 직접 열어야 소리가 들어온다.
+     * 성공하면 true.
+     */
+    private boolean openBtCall(AudioManager am, AudioDeviceInfo mic) {
+        am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+        if (Build.VERSION.SDK_INT >= 31) {
+            AudioDeviceInfo target = null;
+            for (AudioDeviceInfo d : am.getAvailableCommunicationDevices()) {
+                int t = d.getType();
+                boolean bt = t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || t == AudioDeviceInfo.TYPE_BLE_HEADSET;
+                if (!bt) continue;
+                if (target == null) target = d;
+                if (mic != null && d.getAddress().equals(mic.getAddress())) { target = d; break; }
+            }
+            if (target != null && am.setCommunicationDevice(target)) return true;
+        }
+        // 예전 방식 (안드로이드 11 이하, 또는 위 방식 실패 시)
+        try {
+            am.startBluetoothSco();
+            am.setBluetoothScoOn(true);
+            for (int i = 0; i < 30 && running; i++) {     // 최대 3초 기다림
+                if (am.isBluetoothScoOn()) return true;
+                Thread.sleep(100);
+            }
+        } catch (Exception ignored) { }
+        return am.isBluetoothScoOn();
+    }
+
+    private void closeBtCall(AudioManager am) {
+        try { if (Build.VERSION.SDK_INT >= 31) am.clearCommunicationDevice(); } catch (Exception ignored) { }
+        try { am.setBluetoothScoOn(false); am.stopBluetoothSco(); } catch (Exception ignored) { }
+        try { am.setMode(AudioManager.MODE_NORMAL); } catch (Exception ignored) { }
+    }
+
     private void relayLoop() {
+        AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        // 입력 장치를 바꾸면 통화 모드/일반 모드가 달라질 수 있어서 처음부터 다시 연다
+        while (running) {
+            runSession(am);
+        }
+        closeBtCall(am);
+    }
+
+    private void runSession(AudioManager am) {
+        int appliedIn = inDeviceId;
+        AudioDeviceInfo mic = findDevice(appliedIn, AudioManager.GET_DEVICES_INPUTS);
+        boolean btMode = isBtMic(mic);
+
+        if (btMode) {
+            routeInfo = "블루투스 이어폰 마이크 연결 중…";
+            boolean ok = openBtCall(am, mic);
+            routeInfo = ok ? "블루투스 이어폰 마이크 연결됨 (통화 모드)"
+                    : "블루투스 통화 연결 실패 – 이어폰 설정에서 '통화' 켜져 있는지 확인";
+        } else {
+            closeBtCall(am);
+            routeInfo = mic == null ? "자동 (폰 기본 마이크)" : "선택한 마이크 사용 중";
+        }
+
         int inMin = AudioRecord.getMinBufferSize(SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         int outMin = AudioTrack.getMinBufferSize(SAMPLE_RATE,
@@ -117,21 +185,22 @@ public class RelayService extends Service {
 
         AudioRecord rec;
         try {
-            rec = new AudioRecord(MediaRecorder.AudioSource.MIC, SAMPLE_RATE,
+            rec = new AudioRecord(btMode ? MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                            : MediaRecorder.AudioSource.MIC, SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, inMin * 2);
         } catch (SecurityException e) {
+            running = false;
             stopSelf();
             return;
         }
+        rec.setPreferredDevice(mic);
 
-        // 고른 마이크(USB 수신기 등)를 우선 입력으로 지정
-        int appliedIn = inDeviceId;
-        rec.setPreferredDevice(findDevice(appliedIn, AudioManager.GET_DEVICES_INPUTS));
-
-        // 음악(미디어)으로 재생해야 블루투스 이어폰이 통화 모드로 바뀌지 않는다
+        // 블루투스 마이크(통화 모드)일 때는 소리도 통화 경로로 같은 이어폰에 보낸다.
+        // 그 밖에는 음악(미디어)으로 재생해서 이어폰이 통화 모드로 바뀌지 않게 한다.
         AudioTrack track = new AudioTrack.Builder()
                 .setAudioAttributes(new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setUsage(btMode ? AudioAttributes.USAGE_VOICE_COMMUNICATION
+                                : AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build())
                 .setAudioFormat(new AudioFormat.Builder()
@@ -144,9 +213,8 @@ public class RelayService extends Service {
                 .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 .build();
 
-        // 고른 출력 장치(블루투스 이어폰, 스피커 등)로 지정
         int appliedOut = outDeviceId;
-        track.setPreferredDevice(findDevice(appliedOut, AudioManager.GET_DEVICES_OUTPUTS));
+        if (!btMode) track.setPreferredDevice(findDevice(appliedOut, AudioManager.GET_DEVICES_OUTPUTS));
 
         short[] buf = new short[Math.max(inMin / 2, 480)];
 
@@ -166,17 +234,13 @@ public class RelayService extends Service {
             rec.startRecording();
             track.play();
             while (running) {
-                // 실행 중에 화면에서 입력/출력을 바꾸면 바로 반영
-                if (appliedIn != inDeviceId) {
-                    appliedIn = inDeviceId;
-                    rec.setPreferredDevice(findDevice(appliedIn, AudioManager.GET_DEVICES_INPUTS));
-                }
+                if (appliedIn != inDeviceId) break;   // 입력을 바꾸면 다시 연다
                 if (appliedOut != outDeviceId) {
                     appliedOut = outDeviceId;
-                    track.setPreferredDevice(findDevice(appliedOut, AudioManager.GET_DEVICES_OUTPUTS));
+                    if (!btMode) track.setPreferredDevice(findDevice(appliedOut, AudioManager.GET_DEVICES_OUTPUTS));
                 }
                 int n = rec.read(buf, 0, buf.length);
-                if (n <= 0) continue;
+                if (n <= 0) { Thread.sleep(20); continue; }
                 float g = gain;
                 boolean hp = windCut;
 
@@ -216,6 +280,7 @@ public class RelayService extends Service {
                 track.write(buf, 0, n);
             }
         } catch (Exception ignored) {
+            try { Thread.sleep(300); } catch (InterruptedException ignored2) { }
         } finally {
             try { rec.stop(); } catch (Exception ignored) { }
             try { track.stop(); } catch (Exception ignored) { }
