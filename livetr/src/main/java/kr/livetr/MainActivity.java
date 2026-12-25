@@ -275,6 +275,26 @@ public class MainActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 10);
             return;
         }
+        if (playbackMode()) {
+            if (Build.VERSION.SDK_INT < 29) { setStatus("폰 소리 번역은 안드로이드 10 이상에서만 돼요"); return; }
+            if (prefs.getString("key", "").trim().isEmpty()) {
+                setStatus("폰 소리 번역은 Gemini 키가 필요해요. ⚙ 설정에서 키를 넣어 주세요.");
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 11);
+            }
+            listening = true;
+            refreshStartLabels();
+            closeBtMic();
+            context.clear();
+            setStatus("다음 창에서 '시작'(또는 '전체 화면/앱 하나')을 눌러 주세요");
+            android.media.projection.MediaProjectionManager mpm =
+                    (android.media.projection.MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+            startActivityForResult(mpm.createScreenCaptureIntent(), 77);
+            return;
+        }
         boolean audioMode = audioModeOn();
         if (prefs.getBoolean("audioMode", false) && !audioMode) {
             setStatus("Gemini 듣기 모드는 API 키가 필요해요. 폰 음성 인식으로 시작할게요.");
@@ -302,6 +322,31 @@ public class MainActivity extends Activity {
         ui.postDelayed(this::startListening, 500); // 블루투스 통화 연결이 열릴 시간
     }
 
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != 77) return;
+        if (res != RESULT_OK || data == null) {
+            listening = false;
+            refreshStartLabels();
+            setStatus("허용하지 않아서 시작하지 못했어요");
+            return;
+        }
+        CaptureService.onReady = () -> ui.post(() -> {
+            if (!listening) return;
+            startAudio();
+            setStatus("폰 소리 듣는 중 – 유튜브로 가서 영상을 틀어 주세요 (분할 화면으로 보면 편해요)");
+        });
+        CaptureService.onFail = () -> ui.post(() -> {
+            listening = false;
+            refreshStartLabels();
+            setStatus("폰 소리를 받을 권한을 얻지 못했어요");
+        });
+        Intent svc = new Intent(this, CaptureService.class)
+                .putExtra("code", res).putExtra("data", data);
+        startForegroundService(svc);
+    }
+
     private void stopAll() {
         listening = false;
         refreshStartLabels();
@@ -311,6 +356,9 @@ public class MainActivity extends Activity {
             recognizer = null;
         }
         stopAudio();
+        if (playbackMode() || CaptureService.projection != null) {
+            ui.postDelayed(() -> stopService(new Intent(this, CaptureService.class)), 300);
+        }
         closeBtMic();
         String rest = join(pending, partial);
         if (!rest.isEmpty()) commit(rest);
@@ -506,6 +554,13 @@ public class MainActivity extends Activity {
 
     // ───────── Gemini 듣기 모드 ─────────
 
+    /** 소리 출처: bt(이어폰 마이크) / phone(폰 마이크) / playback(폰에서 재생되는 소리) */
+    private String srcMode() {
+        return prefs.getString("srcMode", prefs.getBoolean("btmic", true) ? "bt" : "phone");
+    }
+
+    private boolean playbackMode() { return "playback".equals(srcMode()); }
+
     private boolean audioModeOn() {
         return prefs.getBoolean("audioMode", false) && !prefs.getString("key", "").trim().isEmpty();
     }
@@ -528,11 +583,32 @@ public class MainActivity extends Activity {
 
     /** 이어폰 마이크 소리를 받아, 말소리 덩어리(쉬는 곳에서 끊음)마다 Gemini로 보낸다 */
     private void recordLoop() {
-        boolean bt = btMicBox.isChecked();
+        boolean playback = playbackMode();
+        boolean bt = !playback && btMicBox.isChecked();
         int min = android.media.AudioRecord.getMinBufferSize(SR,
                 android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT);
         android.media.AudioRecord rec;
         try {
+            if (playback) {
+                android.media.projection.MediaProjection mp = CaptureService.projection;
+                if (mp == null) throw new Exception("폰 소리 권한이 없어요");
+                android.media.AudioPlaybackCaptureConfiguration cfg =
+                        new android.media.AudioPlaybackCaptureConfiguration.Builder(mp)
+                                .addMatchingUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                                .addMatchingUsage(android.media.AudioAttributes.USAGE_GAME)
+                                .addMatchingUsage(android.media.AudioAttributes.USAGE_UNKNOWN)
+                                .build();
+                rec = new android.media.AudioRecord.Builder()
+                        .setAudioFormat(new android.media.AudioFormat.Builder()
+                                .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(SR)
+                                .setChannelMask(android.media.AudioFormat.CHANNEL_IN_MONO)
+                                .build())
+                        .setBufferSizeInBytes(Math.max(min, SR) * 2)
+                        .setAudioPlaybackCaptureConfig(cfg)
+                        .build();
+                rec.startRecording();
+            } else
             rec = new android.media.AudioRecord(
                     bt ? android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION
                        : android.media.MediaRecorder.AudioSource.MIC,
@@ -548,9 +624,9 @@ public class MainActivity extends Activity {
                     }
                 }
             }
-            rec.startRecording();
+            if (!playback) rec.startRecording();
         } catch (Exception e) {
-            ui.post(() -> setStatus("마이크를 열지 못했어요: " + shorten(e.getMessage())));
+            ui.post(() -> setStatus("소리를 받지 못했어요: " + shorten(e.getMessage())));
             return;
         }
 
@@ -747,7 +823,8 @@ public class MainActivity extends Activity {
                                      ArrayList<String[]> ctx, String wavB64) throws Exception {
         StringBuilder p = new StringBuilder();
         p.append("이 오디오는 회의에서 ").append(srcName).append("로 말하는 소리입니다. ")
-         .append("헤드셋 소리를 이어폰 마이크로 다시 녹음해서 음질이 낮고 웅웅거릴 수 있습니다.\n")
+         .append(playbackMode() ? "폰에서 재생되는 영상 소리를 직접 녹음한 것이라 배경 음악이나 효과음이 섞여 있을 수 있습니다.\n"
+                 : "헤드셋 소리를 이어폰 마이크로 다시 녹음해서 음질이 낮고 웅웅거릴 수 있습니다.\n")
          .append("1) 들리는 말을 ").append(srcName).append(" 원문 그대로 정확하게 받아 적으세요. ")
          .append("앞 문맥과 회의 흐름을 참고해 잘 안 들리는 단어를 가장 그럴듯하게 판단하세요.\n")
          .append("2) 그 내용을 자연스러운 ").append(tgtName).append("로 번역하세요.\n")
@@ -1073,7 +1150,7 @@ public class MainActivity extends Activity {
     }
 
     private void updateSettingsLabel() {
-        settingsBtn.setText(audioModeOn() ? "⚙ Gemini 듣기" : geminiOn() ? "⚙ Gemini" : "⚙ 내장");
+        settingsBtn.setText(playbackMode() ? "⚙ 폰 소리" : audioModeOn() ? "⚙ Gemini 듣기" : geminiOn() ? "⚙ Gemini" : "⚙ 내장");
     }
 
     private void showSettings() {
@@ -1109,10 +1186,21 @@ public class MainActivity extends Activity {
         aRg.check(prefs.getBoolean("audioMode", false) ? 302 : 301);
         box.addView(aRg);
 
-        CheckBox btBox = new CheckBox(this);
-        btBox.setText("블루투스 이어폰 마이크로 듣기 (끄면 폰 마이크)");
-        btBox.setChecked(prefs.getBoolean("btmic", true));
-        box.addView(btBox);
+        TextView sLabel = new TextView(this);
+        sLabel.setText("\n소리 받는 곳");
+        box.addView(sLabel);
+        RadioGroup sRg = new RadioGroup(this);
+        String[][] srcOpts = {{"bt", "블루투스 이어폰 마이크 (회의 헤드셋 소리)"},
+                {"phone", "폰 마이크"},
+                {"playback", "폰에서 나오는 소리 (유튜브 등) – Gemini 키 필요"}};
+        for (int si = 0; si < srcOpts.length; si++) {
+            RadioButton rb = new RadioButton(this);
+            rb.setText(srcOpts[si][1]);
+            rb.setId(400 + si);
+            sRg.addView(rb);
+            if (srcOpts[si][0].equals(srcMode())) sRg.check(400 + si);
+        }
+        box.addView(sRg);
 
         TextView gLabel = new TextView(this);
         gLabel.setText("\n말이 잠깐 끊겨도 한 문단으로 이어 붙이는 시간");
@@ -1224,12 +1312,14 @@ public class MainActivity extends Activity {
                             .putString("key", keyEt.getText().toString().trim().isEmpty()
                                     ? prefs.getString("key", "") : keyEt.getText().toString().trim())
                             .putString("model", m.isEmpty() ? DEFAULT_MODEL : m)
-                            .putBoolean("btmic", btBox.isChecked())
+                            .putString("srcMode", sRg.getCheckedRadioButtonId() >= 400
+                                    ? srcOpts[sRg.getCheckedRadioButtonId() - 400][0] : "bt")
+                            .putBoolean("btmic", sRg.getCheckedRadioButtonId() == 400)
                             .putBoolean("audioMode", aRg.getCheckedRadioButtonId() == 302)
                             .putInt("gap", gapRg.getCheckedRadioButtonId() >= 100
                                     ? gaps[gapRg.getCheckedRadioButtonId() - 100] : 2500)
                             .apply();
-                    btMicBox.setChecked(btBox.isChecked());
+                    btMicBox.setChecked(sRg.getCheckedRadioButtonId() == 400);
                     updateSettingsLabel();
                     if (rg.getCheckedRadioButtonId() == 2) testGemini();
                 })
