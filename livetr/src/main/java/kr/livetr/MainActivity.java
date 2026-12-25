@@ -1119,20 +1119,150 @@ public class MainActivity extends Activity {
     }
 
     /** 말이 충분히 멈췄으면(또는 문단이 너무 길면) 모인 문단을 한꺼번에 번역 */
+    private static final int MIN_SENTENCE = 30;   // 이보다 짧은 문장은 다음 문장과 붙여서 번역
+    private static final int SMART_LEN = 160;     // 문장 부호 없이 이만큼 쌓이면 Gemini에게 문장 단위로 나눠 달라고 함
+    private boolean smartBusy = false;
+
+    /**
+     * 모인 말을 문장 단위로 끊어서 번역:
+     * 1) 말이 충분히 멈추면 전부
+     * 2) 문장 부호(. ? !)가 있으면 마지막 완성 문장까지
+     * 3) 문장 부호 없이 길어지면 Gemini가 완성된 문장까지만 번역하고 끝나지 않은 부분은 다음으로 넘김
+     */
     private void flush() {
         if (pending.isEmpty()) return;
         long quiet = System.currentTimeMillis() - lastHeard;
-        boolean tooLong = pending.length() >= MAX_PARAGRAPH;
-        if (tooLong || (partial.isEmpty() && quiet >= gapMs())) {
+
+        if (partial.isEmpty() && quiet >= gapMs() && !smartBusy) {
             String para = pending;
             pending = "";
             liveTr = "";
             commit(para);
             updateLive(false);
-        } else {
+            return;
+        }
+
+        int cut = lastSentenceEnd(pending);
+        if (cut >= MIN_SENTENCE) {
+            String done = pending.substring(0, cut).trim();
+            pending = pending.substring(cut).trim();
+            liveTr = "";
+            commit(done);
+            updateLive(false);
+        } else if (pending.length() >= SMART_LEN && !smartBusy) {
+            if (geminiOn() && !srcCode().equals(tgtCode())) {
+                String para = pending;
+                pending = "";
+                commitSmart(para);
+                updateLive(false);
+            } else if (pending.length() >= MAX_PARAGRAPH / 2) {
+                int sp = pending.lastIndexOf(' ', MAX_PARAGRAPH / 2);
+                if (sp < MIN_SENTENCE) sp = Math.min(pending.length(), MAX_PARAGRAPH / 2);
+                String done = pending.substring(0, sp).trim();
+                pending = pending.substring(sp).trim();
+                commit(done);
+                updateLive(false);
+            }
+        }
+        if (!pending.isEmpty()) {
             ui.removeCallbacks(flushCheck);
             ui.postDelayed(flushCheck, 300);
         }
+    }
+
+    /** 마지막 '완성된 문장'이 끝나는 위치 (문장 부호 바로 뒤). 없으면 -1 */
+    private static int lastSentenceEnd(String t) {
+        for (int i = t.length() - 1; i >= 0; i--) {
+            char c = t.charAt(i);
+            if (c == '.' || c == '?' || c == '!' || c == '。' || c == '？' || c == '！') {
+                boolean endOk = i == t.length() - 1 || Character.isWhitespace(t.charAt(i + 1))
+                        || c == '。' || c == '？' || c == '！';
+                // 숫자 사이 점(3.5)이나 짧은 약어(Mr.)는 문장 끝으로 보지 않음
+                boolean decimal = c == '.' && i > 0 && i + 1 < t.length()
+                        && Character.isDigit(t.charAt(i - 1)) && Character.isDigit(t.charAt(i + 1));
+                boolean abbr = c == '.' && i >= 2 && t.substring(Math.max(0, i - 3), i).matches(".*\\b(Mr|Ms|Dr|vs|St|Mrs)$");
+                if (endOk && !decimal && !abbr) return i + 1;
+            }
+        }
+        return -1;
+    }
+
+    /** Gemini가 완성된 문장만 골라 원문/번역을 주고, 끝나지 않은 꼬리는 돌려줌 */
+    private void commitSmart(final String para) {
+        smartBusy = true;
+        final Object marker = new Object();
+        int ph = transcript.length();
+        appendStyled("…\n\n", Color.WHITE, textSize, true);
+        transcript.setSpan(marker, ph, transcript.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        render();
+
+        final String key = prefs.getString("key", "").trim();
+        final String model = prefs.getString("model", DEFAULT_MODEL).trim();
+        final String srcName = LANGS[srcSpin.getSelectedItemPosition()][0];
+        final String tgtName = LANGS[tgtSpin.getSelectedItemPosition()][0];
+        final ArrayList<String[]> ctx = new ArrayList<>(context);
+        net.execute(() -> {
+            String[] r = null;
+            try {
+                r = withFallback(model, m -> callGeminiSplit(key, m, srcName, tgtName, ctx, para));
+            } catch (Exception ignored) { }
+            final String[] fr = r;
+            ui.post(() -> {
+                smartBusy = false;
+                int a = transcript.getSpanStart(marker), b = transcript.getSpanEnd(marker);
+                if (fr == null) {
+                    // 실패: 통째로 일반 번역으로
+                    if (a >= 0 && b > a) { transcript.removeSpan(marker); transcript.replace(a, b, ""); }
+                    commit(para);
+                    return;
+                }
+                String done = fr[0], tr = fr[1], rest = fr[2];
+                if (a >= 0 && b > a) {
+                    transcript.removeSpan(marker);
+                    SpannableStringBuilder piece = new SpannableStringBuilder();
+                    if (!done.isEmpty()) {
+                        piece.append(styled(done + "\n", Color.GRAY, textSize - 6, false));
+                        piece.append(styled(tr + "\n\n", Color.WHITE, textSize, true));
+                        context.add(new String[]{done, tr});
+                        while (context.size() > 6) context.removeFirst();
+                    }
+                    transcript.replace(a, b, piece);
+                }
+                if (!rest.isEmpty()) pending = join(rest, pending);   // 끝나지 않은 부분은 다음 문장과 이어서
+                updateLive(false);
+                scheduleFlush();
+            });
+        });
+    }
+
+    private String[] callGeminiSplit(String key, String model, String srcName, String tgtName,
+                                     ArrayList<String[]> ctx, String text) throws Exception {
+        StringBuilder p = new StringBuilder();
+        p.append("당신은 실시간 통역사입니다. 아래는 음성 인식으로 받아 적은 ").append(srcName)
+         .append(" 말인데, 문장 부호가 없고 마지막 문장은 아직 말하는 중이라 끝나지 않았을 수 있습니다.\n")
+         .append("1) 앞에서부터 '완성된 문장들'만 골라 문장 부호를 넣어 정리하고 (source)\n")
+         .append("2) 그 부분을 자연스러운 ").append(tgtName).append("로 번역하고 (translation)\n")
+         .append("3) 아직 끝나지 않은 마지막 부분은 원문 그대로 rest에 넣으세요. 모두 완성됐다면 rest는 빈 문자열.\n")
+         .append("음성 인식 오류는 문맥으로 바로잡으세요. 반드시 JSON 한 개만 출력: ")
+         .append("{\"source\": \"\", \"translation\": \"\", \"rest\": \"\"}\n");
+        if (!ctx.isEmpty()) {
+            p.append("\n[앞 문맥]\n");
+            for (String[] c : ctx) p.append(c[0]).append("\n→ ").append(c[1]).append("\n");
+        }
+        p.append("\n[받아 적은 말]\n").append(text);
+        JSONObject body = new JSONObject();
+        body.put("contents", new JSONArray().put(new JSONObject().put("role", "user")
+                .put("parts", new JSONArray().put(new JSONObject().put("text", p.toString())))));
+        body.put("generationConfig", new JSONObject().put("temperature", 0.2)
+                .put("responseMimeType", "application/json"));
+        String out = postGenerate(key, model, body, 10000).trim();
+        if (out.startsWith("```")) out = out.replaceAll("^```[a-zA-Z]*\\s*", "").replaceAll("```\\s*$", "").trim();
+        JSONObject j = new JSONObject(out);
+        String src = j.optString("source", "").trim();
+        String tr = j.optString("translation", "").trim();
+        String rest = j.optString("rest", "").trim();
+        if (src.isEmpty() && rest.isEmpty()) throw new Exception("빈 응답");
+        return new String[]{src, tr, rest};
     }
 
     private static String first(Bundle r) {
