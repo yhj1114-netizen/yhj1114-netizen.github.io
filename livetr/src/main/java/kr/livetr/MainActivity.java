@@ -277,10 +277,12 @@ public class MainActivity extends Activity {
         }
         if (playbackMode()) {
             if (Build.VERSION.SDK_INT < 29) { setStatus("폰 소리 번역은 안드로이드 10 이상에서만 돼요"); return; }
-            if (prefs.getString("key", "").trim().isEmpty()) {
-                setStatus("폰 소리 번역은 Gemini 키가 필요해요. ⚙ 설정에서 키를 넣어 주세요.");
+            boolean needGemini = audioModeOn() || Build.VERSION.SDK_INT < 33;
+            if (needGemini && prefs.getString("key", "").trim().isEmpty()) {
+                setStatus("이 폰에서는 폰 소리 번역에 Gemini 키가 필요해요. ⚙ 설정에서 키를 넣어 주세요.");
                 return;
             }
+            prepareTranslator();
             if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                     != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 11);
@@ -334,8 +336,16 @@ public class MainActivity extends Activity {
         }
         CaptureService.onReady = () -> ui.post(() -> {
             if (!listening) return;
-            startAudio();
-            setStatus("폰 소리 듣는 중 – 유튜브로 가서 영상을 틀어 주세요 (분할 화면으로 보면 편해요)");
+            if (audioModeOn() || Build.VERSION.SDK_INT < 33) {
+                startAudio();
+                setStatus("폰 소리 듣는 중 (Gemini 듣기) – 유튜브로 가서 영상을 틀어 주세요");
+            } else {
+                pbQuickFails = 0;
+                useOnDevice = false;
+                startPlaybackCapture();
+                startListening();
+                setStatus("폰 소리 듣는 중 (폰 음성 인식) – 유튜브로 가서 영상을 틀어 주세요");
+            }
         });
         CaptureService.onFail = () -> ui.post(() -> {
             listening = false;
@@ -356,6 +366,7 @@ public class MainActivity extends Activity {
             recognizer = null;
         }
         stopAudio();
+        stopPlaybackCapture();
         if (playbackMode() || CaptureService.projection != null) {
             ui.postDelayed(() -> stopService(new Intent(this, CaptureService.class)), 300);
         }
@@ -453,6 +464,7 @@ public class MainActivity extends Activity {
 
     private void startListening() {
         if (!listening) return;
+        if (playbackMode()) { startPlaybackSession(); return; }
         keepBtMic();
         if (recognizer == null) {
             recognizer = SpeechRecognizer.createSpeechRecognizer(this);
@@ -500,6 +512,7 @@ public class MainActivity extends Activity {
 
         public void onError(int error) {
             if (!listening) return;
+            if (playbackMode() && handlePlaybackError(error)) return;
             switch (error) {
                 case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS:
                     stopAll();
@@ -550,6 +563,24 @@ public class MainActivity extends Activity {
         }
 
         public void onEvent(int type, Bundle p) { }
+
+        // 안드로이드 13+: 끊지 않고 계속 듣는 '구간' 결과 (폰 소리 모드)
+        public void onSegmentResults(Bundle r) {
+            String s = first(r);
+            if (s == null || s.isEmpty()) s = partial;
+            partial = "";
+            if (s != null && !s.isEmpty()) {
+                pending = join(pending, s);
+                lastHeard = System.currentTimeMillis();
+                pbQuickFails = 0;
+            }
+            updateLive(true);
+            scheduleFlush();
+        }
+
+        public void onEndOfSegmentedSession() {
+            restart(50, false);
+        }
     };
 
     // ───────── Gemini 듣기 모드 ─────────
@@ -590,23 +621,7 @@ public class MainActivity extends Activity {
         android.media.AudioRecord rec;
         try {
             if (playback) {
-                android.media.projection.MediaProjection mp = CaptureService.projection;
-                if (mp == null) throw new Exception("폰 소리 권한이 없어요");
-                android.media.AudioPlaybackCaptureConfiguration cfg =
-                        new android.media.AudioPlaybackCaptureConfiguration.Builder(mp)
-                                .addMatchingUsage(android.media.AudioAttributes.USAGE_MEDIA)
-                                .addMatchingUsage(android.media.AudioAttributes.USAGE_GAME)
-                                .addMatchingUsage(android.media.AudioAttributes.USAGE_UNKNOWN)
-                                .build();
-                rec = new android.media.AudioRecord.Builder()
-                        .setAudioFormat(new android.media.AudioFormat.Builder()
-                                .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
-                                .setSampleRate(SR)
-                                .setChannelMask(android.media.AudioFormat.CHANNEL_IN_MONO)
-                                .build())
-                        .setBufferSizeInBytes(Math.max(min, SR) * 2)
-                        .setAudioPlaybackCaptureConfig(cfg)
-                        .build();
+                rec = createPlaybackRecord();
                 rec.startRecording();
             } else
             rec = new android.media.AudioRecord(
@@ -706,6 +721,167 @@ public class MainActivity extends Activity {
         try { rec.stop(); } catch (Exception ignored) { }
         rec.release();
         ui.post(() -> { liveSrc = ""; render(); });
+    }
+
+    // ───────── 폰 소리 → 폰 음성 인식 (안드로이드 13+) ─────────
+
+    private android.media.AudioRecord pbRec;
+    private Thread pbThread;
+    private volatile boolean pbRunning = false;
+    private volatile java.io.OutputStream pbOut;
+    private android.os.ParcelFileDescriptor pbReadSide;
+    private boolean useOnDevice = false;
+    private int pbQuickFails = 0;
+    private long pbSessionStart = 0;
+
+    private android.media.AudioRecord createPlaybackRecord() throws Exception {
+        android.media.projection.MediaProjection mp = CaptureService.projection;
+        if (mp == null) throw new Exception("폰 소리 권한이 없어요");
+        int min = android.media.AudioRecord.getMinBufferSize(SR,
+                android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT);
+        android.media.AudioPlaybackCaptureConfiguration cfg =
+                new android.media.AudioPlaybackCaptureConfiguration.Builder(mp)
+                        .addMatchingUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                        .addMatchingUsage(android.media.AudioAttributes.USAGE_GAME)
+                        .addMatchingUsage(android.media.AudioAttributes.USAGE_UNKNOWN)
+                        .build();
+        return new android.media.AudioRecord.Builder()
+                .setAudioFormat(new android.media.AudioFormat.Builder()
+                        .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(SR)
+                        .setChannelMask(android.media.AudioFormat.CHANNEL_IN_MONO)
+                        .build())
+                .setBufferSizeInBytes(Math.max(min, SR) * 2)
+                .setAudioPlaybackCaptureConfig(cfg)
+                .build();
+    }
+
+    /** 폰 소리를 계속 받아서, 지금 열려 있는 음성 인식 통로(pipe)에 흘려 넣는다 */
+    private void startPlaybackCapture() {
+        stopPlaybackCapture();
+        try {
+            pbRec = createPlaybackRecord();
+            pbRec.startRecording();
+        } catch (Exception e) {
+            setStatus("폰 소리를 받지 못했어요: " + shorten(e.getMessage()));
+            return;
+        }
+        pbRunning = true;
+        final android.media.AudioRecord rec = pbRec;
+        pbThread = new Thread(() -> {
+            byte[] b = new byte[SR / 10 * 2];   // 0.1초
+            while (pbRunning) {
+                int r = rec.read(b, 0, b.length);
+                if (r <= 0) continue;
+                double sum = 0;
+                for (int i = 0; i + 1 < r; i += 2) {
+                    short v = (short) ((b[i] & 0xff) | (b[i + 1] << 8));
+                    sum += (double) v * v;
+                }
+                float rms = (float) Math.sqrt(sum / Math.max(1, r / 2));
+                long now = System.currentTimeMillis();
+                if (now - lastLevelUi > 150) {
+                    lastLevelUi = now;
+                    final int k = Math.max(0, Math.min(20, (int) (rms / 150)));
+                    ui.post(() -> {
+                        StringBuilder sb = new StringBuilder("입력 ");
+                        for (int j = 0; j < k; j++) sb.append('▮');
+                        levelView.setText(sb);
+                    });
+                }
+                java.io.OutputStream o = pbOut;
+                if (o != null) {
+                    try { o.write(b, 0, r); } catch (Exception e) { if (pbOut == o) pbOut = null; }
+                }
+            }
+            try { rec.stop(); } catch (Exception ignored) { }
+            rec.release();
+        }, "playback-capture");
+        pbThread.start();
+    }
+
+    private void stopPlaybackCapture() {
+        pbRunning = false;
+        pbThread = null;
+        pbRec = null;
+        closePipe();
+    }
+
+    private void closePipe() {
+        java.io.OutputStream o = pbOut;
+        pbOut = null;
+        if (o != null) try { o.close(); } catch (Exception ignored) { }
+        if (pbReadSide != null) try { pbReadSide.close(); } catch (Exception ignored) { }
+        pbReadSide = null;
+    }
+
+    /** 음성 인식 한 회차: 새 통로를 만들어 폰 소리를 넣어 주고, 끊지 않고 계속 듣게 한다 */
+    private void startPlaybackSession() {
+        if (!listening || Build.VERSION.SDK_INT < 33) return;
+        try {
+            closePipe();
+            android.os.ParcelFileDescriptor[] pipe = android.os.ParcelFileDescriptor.createPipe();
+            pbReadSide = pipe[0];
+            pbOut = new android.os.ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]);
+
+            if (recognizer == null) {
+                recognizer = (useOnDevice && SpeechRecognizer.isOnDeviceRecognitionAvailable(this))
+                        ? SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+                        : SpeechRecognizer.createSpeechRecognizer(this);
+                recognizer.setRecognitionListener(listener);
+            }
+            Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, srcTag());
+            i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+            i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+            i.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+            i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pipe[0]);
+            i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1);
+            i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, android.media.AudioFormat.ENCODING_PCM_16BIT);
+            i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, SR);
+            i.putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE);
+            pbSessionStart = System.currentTimeMillis();
+            recognizer.startListening(i);
+        } catch (Exception e) {
+            handlePlaybackError(SpeechRecognizer.ERROR_CLIENT);
+        }
+    }
+
+    /** 폰 음성 인식이 폰 소리를 못 받으면: 기기 내 인식으로 바꿔 보고, 그래도 안 되면 Gemini 듣기로 */
+    private boolean handlePlaybackError(int error) {
+        boolean quick = System.currentTimeMillis() - pbSessionStart < 3000;
+        if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+            if (!partial.isEmpty()) { pending = join(pending, partial); partial = ""; updateLive(false); }
+            scheduleFlush();
+            restart(100, false);
+            return true;
+        }
+        if (quick) pbQuickFails++;
+        if (pbQuickFails >= 2 && !useOnDevice && SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
+            useOnDevice = true;
+            pbQuickFails = 0;
+            setStatus("기본 음성 인식이 폰 소리를 못 받아서, 기기 안 음성 인식으로 바꿔 볼게요");
+            restart(300, true);
+            return true;
+        }
+        if (pbQuickFails >= 2) {
+            if (!prefs.getString("key", "").trim().isEmpty()) {
+                setStatus("이 폰의 음성 인식은 폰 소리를 직접 받지 못해요 → Gemini 듣기로 바꿨어요");
+                if (recognizer != null) { try { recognizer.destroy(); } catch (Exception ignored) { } recognizer = null; }
+                stopPlaybackCapture();
+                startAudio();
+            } else {
+                stopAll();
+                setStatus("이 폰의 음성 인식은 폰 소리를 직접 받지 못해요. Gemini 키를 넣으면 Gemini 듣기로 쓸 수 있어요.");
+            }
+            return true;
+        }
+        if (error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE || error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED) {
+            return false;   // 기존 안내 문구 사용
+        }
+        restart(400, true);
+        return true;
     }
 
     private static byte[] toBytes(short[] s) {
@@ -1192,7 +1368,7 @@ public class MainActivity extends Activity {
         RadioGroup sRg = new RadioGroup(this);
         String[][] srcOpts = {{"bt", "블루투스 이어폰 마이크 (회의 헤드셋 소리)"},
                 {"phone", "폰 마이크"},
-                {"playback", "폰에서 나오는 소리 (유튜브 등) – Gemini 키 필요"}};
+                {"playback", "폰에서 나오는 소리 (유튜브 등)"}};
         for (int si = 0; si < srcOpts.length; si++) {
             RadioButton rb = new RadioButton(this);
             rb.setText(srcOpts[si][1]);
