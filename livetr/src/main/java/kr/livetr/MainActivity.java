@@ -69,6 +69,11 @@ public class MainActivity extends Activity {
             {"이탈리아어", "it"}, {"포르투갈어(브라질)", "pt-BR"},
     };
 
+    // 입력 언어: 화면 이름, 언어 코드 ("" = 자동 감지)
+    private static final String[][] SRC_LANGS = {
+            {"자동 감지", ""}, {"영어", "en"}, {"중국어", "zh"}, {"일본어", "ja"}, {"한국어", "ko"},
+    };
+
     // 시도할 연결 방식 (모델 이름, 받아 적기 설정 위치). 앞에서 실패하면 다음 것으로.
     private static final String[][] SETUPS = {
             {"gemini-4-live-translate", "gen"},
@@ -86,7 +91,8 @@ public class MainActivity extends Activity {
     private AudioManager am;
 
     // 화면
-    private Spinner tgtSpin;
+    private Spinner tgtSpin, srcSpin;
+    private boolean hintsOff = false;   // 서버가 입력 언어 힌트를 거부하면 빼고 연결
     private Button startBtn, settingsBtn, miniStart, jumpBtn;
     private LinearLayout controls, miniBar;
     private TextView statusView, levelView, transcriptView, liveView;
@@ -141,9 +147,23 @@ public class MainActivity extends Activity {
         LinearLayout row1 = new LinearLayout(this);
         row1.setOrientation(LinearLayout.HORIZONTAL);
         row1.setGravity(Gravity.CENTER_VERTICAL);
+        String[] srcNames = new String[SRC_LANGS.length];
+        for (int i = 0; i < SRC_LANGS.length; i++) srcNames[i] = SRC_LANGS[i][0];
+        srcSpin = new Spinner(this);
+        srcSpin.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, srcNames));
+        srcSpin.setSelection(Math.min(prefs.getInt("src", 0), SRC_LANGS.length - 1));
+        srcSpin.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                if (pos != prefs.getInt("src", 0)) {
+                    prefs.edit().putInt("src", pos).apply();
+                    if (listening) { stopAll(); setStatus("입력 언어가 바뀌어서 멈췄어요. 다시 시작을 눌러 주세요."); }
+                }
+            }
+            public void onNothingSelected(AdapterView<?> p) { }
+        });
         TextView lbl = new TextView(this);
-        lbl.setText("자동 감지 → ");
-        lbl.setTextSize(14);
+        lbl.setText(" → ");
+        lbl.setTextSize(16);
         String[] names = new String[LANGS.length];
         for (int i = 0; i < LANGS.length; i++) names[i] = LANGS[i][0];
         tgtSpin = new Spinner(this);
@@ -159,6 +179,7 @@ public class MainActivity extends Activity {
             public void onNothingSelected(AdapterView<?> p) { }
         });
         settingsBtn = smallButton("⚙", v -> showSettings());
+        row1.addView(srcSpin, new LinearLayout.LayoutParams(0, dp(40), 1));
         row1.addView(lbl);
         row1.addView(tgtSpin, new LinearLayout.LayoutParams(0, dp(40), 1));
         row1.addView(settingsBtn, new LinearLayout.LayoutParams(-2, dp(40)));
@@ -280,6 +301,7 @@ public class MainActivity extends Activity {
         }
         listening = true;
         everReady = false;
+        hintsOff = false;
         refreshStartLabels();
 
         if ("playback".equals(srcMode())) {
@@ -387,11 +409,23 @@ public class MainActivity extends Activity {
                 .put("responseModalities", new org.json.JSONArray().put("AUDIO"))
                 .put("translationConfig", translation);
         JSONObject setup = new JSONObject().put("model", "models/" + cfg[0]);
+        String srcCode = SRC_LANGS[srcSpin.getSelectedItemPosition()][1];
+        JSONObject inTr = new JSONObject();
+        if (!srcCode.isEmpty() && !hintsOff) {
+            // 받아 적기에 '이 소리는 ○○어' 힌트 + 번역 모델에도 같은 안내
+            inTr.put("languageCodes", new org.json.JSONArray().put(srcCode));
+            String name = SRC_LANGS[srcSpin.getSelectedItemPosition()][0];
+            String en = srcCode.equals("en") ? "English" : srcCode.equals("zh") ? "Chinese"
+                    : srcCode.equals("ja") ? "Japanese" : "Korean";
+            setup.put("systemInstruction", new JSONObject().put("parts", new org.json.JSONArray()
+                    .put(new JSONObject().put("text", "The speaker is speaking " + en + " (" + name
+                            + "). Treat all input speech as " + en + " and translate it."))));
+        }
         if ("gen".equals(cfg[1])) {
-            gen.put("inputAudioTranscription", new JSONObject());
+            gen.put("inputAudioTranscription", inTr);
             gen.put("outputAudioTranscription", new JSONObject());
         } else {
-            setup.put("inputAudioTranscription", new JSONObject());
+            setup.put("inputAudioTranscription", inTr);
             setup.put("outputAudioTranscription", new JSONObject());
         }
         setup.put("generationConfig", gen);
@@ -407,7 +441,9 @@ public class MainActivity extends Activity {
                     wsReady = true;
                     everReady = true;
                     prefs.edit().putInt("setupIndex", setupIndex).apply();
-                    setStatus("번역 중이에요 (" + SETUPS[setupIndex][0] + ")");
+                    String srcName = SRC_LANGS[srcSpin.getSelectedItemPosition()][0];
+                    setStatus("번역 중이에요 (" + SETUPS[setupIndex][0] + ", 입력: "
+                            + (hintsOff && srcSpin.getSelectedItemPosition() > 0 ? "자동 감지 – 지정이 거부됨" : srcName) + ")");
                 });
                 return;
             }
@@ -437,6 +473,13 @@ public class MainActivity extends Activity {
             if (keyProblem) {
                 stopAll();
                 setStatus("API 키를 확인해 주세요: " + shorten(lastError));
+                return;
+            }
+            // 입력 언어 힌트를 서버가 거부했을 수 있음 → 힌트 없이 같은 방식으로 한 번 더
+            if (!hintsOff && !SRC_LANGS[srcSpin.getSelectedItemPosition()][1].isEmpty()) {
+                hintsOff = true;
+                setStatus("입력 언어 지정 없이 다시 연결 중… (" + shorten(lastError) + ")");
+                ui.postDelayed(this::connect, 300);
                 return;
             }
             // 설정이 안 맞았을 수 있음 → 다음 연결 방식으로
