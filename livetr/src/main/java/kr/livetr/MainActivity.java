@@ -760,7 +760,7 @@ public class MainActivity extends Activity {
                 .setMessage(I18n.t("화면의 자막을 지울까요?\n저장하지 않은 내용은 사라져요."))
                 .setPositiveButton(I18n.t("저장하고 지우기"), (d, w) -> { if (saveScript()) clearAll(); })
                 .setNeutralButton(I18n.t("그냥 지우기"), (d, w) -> clearAll())
-                .setNegativeButton(I18n.t("취소"), (d, w) -> { gain = oldGain; gate = oldGate; })
+                .setNegativeButton(I18n.t("취소"), null)
                 .show();
     }
 
@@ -990,7 +990,7 @@ public class MainActivity extends Activity {
                     if (listening) { stopAll(); setStatus(I18n.t("설정이 바뀌어서 멈췄어요. 다시 시작을 눌러 주세요.")); }
                     else setStatus(prefs.getString("key", "").isEmpty() ? I18n.t("API 키를 넣어 주세요") : I18n.t("저장했어요. ▶ 시작을 눌러 주세요"));
                 })
-                .setNegativeButton(I18n.t("취소"), null)
+                .setNegativeButton(I18n.t("취소"), (d, w) -> { gain = oldGain; gate = oldGate; })
                 .show();
     }
 
