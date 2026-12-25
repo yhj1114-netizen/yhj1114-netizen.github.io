@@ -103,6 +103,7 @@ public class MainActivity extends Activity {
     // Gemini 번역 설정
     private SharedPreferences prefs;
     private final ExecutorService net = Executors.newSingleThreadExecutor();
+    private final ExecutorService audioNet = Executors.newFixedThreadPool(3);  // 소리 덩어리는 동시에 여러 개 보냄
     private final LinkedList<String[]> context = new LinkedList<>(); // 최근 {원문, 번역}
     private volatile String lastGeminiError = "";
     private long lastFailAt = 0;
@@ -560,8 +561,8 @@ public class MainActivity extends Activity {
         float floor = 300f;
         boolean inSpeech = false;
         int silenceMs = 0, speechMs = 0, segMs = 0;
-        int gap = Math.max(700, gapMs() / 2);           // 이만큼 조용하면 한 덩어리 끝
-        final int maxSeg = 12000;                        // 최대 12초마다 끊어서 보냄
+        int gap = Math.max(500, gapMs() / 3);           // 이만큼 조용하면 한 덩어리 끝
+        final int maxSeg = 8000;                         // 최대 8초마다 끊어서 보냄
         long lastLive = 0;
 
         while (audioRunning) {
@@ -680,7 +681,7 @@ public class MainActivity extends Activity {
         final ArrayList<String[]> ctx = new ArrayList<>(context);
         final String b64 = android.util.Base64.encodeToString(wav(pcm), android.util.Base64.NO_WRAP);
 
-        net.execute(() -> {
+        audioNet.execute(() -> {
             String[] r = null;
             String err = null;
             try {
@@ -766,7 +767,7 @@ public class MainActivity extends Activity {
                 .put("temperature", 0.2)
                 .put("responseMimeType", "application/json"));
 
-        String text = postGenerate(key, model, body, 20000);
+        String text = postGenerate(key, model, body, 15000);
         text = text.trim();
         if (text.startsWith("```")) {
             text = text.replaceAll("^```[a-zA-Z]*\\s*", "").replaceAll("```\\s*$", "").trim();
@@ -775,7 +776,24 @@ public class MainActivity extends Activity {
         return new String[]{j.optString("source", "").trim(), j.optString("translation", "").trim()};
     }
 
+    /** 답하기 전에 '생각'하는 단계를 끄면 훨씬 빨라짐. 모델이 그 설정을 거부하면 빼고 다시 보냄 */
     private String postGenerate(String key, String model, JSONObject body, int readTimeout) throws Exception {
+        JSONObject fast = new JSONObject(body.toString());
+        JSONObject gc = fast.optJSONObject("generationConfig");
+        if (gc == null) { gc = new JSONObject(); fast.put("generationConfig", gc); }
+        if (model.contains("2.5")) gc.put("thinkingConfig", new JSONObject().put("thinkingBudget", 0));
+        else gc.put("thinkingConfig", new JSONObject().put("thinkingLevel", "minimal"));
+        try {
+            return postGenerateRaw(key, model, fast, readTimeout);
+        } catch (Exception e) {
+            if (String.valueOf(e.getMessage()).startsWith("HTTP 400")) {
+                return postGenerateRaw(key, model, body, readTimeout);
+            }
+            throw e;
+        }
+    }
+
+    private String postGenerateRaw(String key, String model, JSONObject body, int readTimeout) throws Exception {
         URL url = new URL("https://generativelanguage.googleapis.com/v1beta/models/"
                 + model + ":generateContent");
         HttpURLConnection c = (HttpURLConnection) url.openConnection();
@@ -992,37 +1010,7 @@ public class MainActivity extends Activity {
         body.put("contents", contents);
         body.put("generationConfig", new JSONObject().put("temperature", 0.2));
 
-        URL url = new URL("https://generativelanguage.googleapis.com/v1beta/models/"
-                + model + ":generateContent");
-        HttpURLConnection c = (HttpURLConnection) url.openConnection();
-        c.setConnectTimeout(8000);
-        c.setReadTimeout(10000);
-        c.setRequestMethod("POST");
-        c.setDoOutput(true);
-        c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-        c.setRequestProperty("x-goog-api-key", key);
-        try (OutputStream os = c.getOutputStream()) {
-            os.write(body.toString().getBytes(StandardCharsets.UTF_8));
-        }
-        int code = c.getResponseCode();
-        InputStream is = code < 300 ? c.getInputStream() : c.getErrorStream();
-        String resp = readAll(is);
-        c.disconnect();
-        if (code >= 300) {
-            String msg = "HTTP " + code;
-            try { msg += " " + new JSONObject(resp).getJSONObject("error").getString("message"); } catch (Exception ignored) { }
-            throw new Exception(msg);
-        }
-        JSONObject j = new JSONObject(resp);
-        JSONArray parts = j.getJSONArray("candidates").getJSONObject(0)
-                .getJSONObject("content").getJSONArray("parts");
-        StringBuilder out = new StringBuilder();
-        for (int i = 0; i < parts.length(); i++) {
-            JSONObject part = parts.getJSONObject(i);
-            if (part.optBoolean("thought", false)) continue;
-            out.append(part.optString("text", ""));
-        }
-        String r = out.toString().trim();
+        String r = postGenerate(key, model, body, 10000).trim();
         if (r.isEmpty()) throw new Exception("빈 응답");
         return r;
     }
