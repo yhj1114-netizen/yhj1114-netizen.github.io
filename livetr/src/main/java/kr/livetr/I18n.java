@@ -8,6 +8,10 @@ public final class I18n {
     public static volatile int lang = 0;
 
     private static final String[][] TABLE = {
+            {"다른 언어를 감지해서 차단했어요: ", "Blocked speech in another language: ", "检测到其他语言，已屏蔽：", "他の言語を検出したのでブロックしました："},
+            {"소리 설정 초기화", "Reset audio settings", "重置声音设置", "音声設定をリセット"},
+            {"입력 언어가 아닌 말은 번역하지 않기", "Don't translate speech in other languages", "不翻译非输入语言的语音", "入力言語以外の話は翻訳しない"},
+            {"맨 위에서 입력 언어를 고른 경우에만 동작해요 (자동 감지일 때는 꺼짐). 다른 언어가 들리면 그 부분의 원문과 번역을 화면에 보여주지 않아요.", "Works only when an input language is chosen at the top (off for auto-detect). Speech in other languages won't be shown, neither the original nor the translation.", "仅在顶部选择了输入语言时有效（自动检测时关闭）。听到其他语言时，不显示该部分的原文和翻译。", "上部で入力言語を選んだときだけ動作します（自動検出のときはオフ）。他の言語が聞こえたら、その部分の原文と翻訳は表示しません。"},
             {"입력 언어가 바뀌어서 멈췄어요. 다시 시작을 눌러 주세요.", "Input language changed, so translation stopped. Tap Start again.", "输入语言已更改，已停止。请再次点击开始。", "入力言語が変わったので停止しました。もう一度開始を押してください。"},
             {"번역 언어가 바뀌어서 멈췄어요. 다시 시작을 눌러 주세요.", "Translation language changed, so translation stopped. Tap Start again.", "翻译语言已更改，已停止。请再次点击开始。", "翻訳言語が変わったので停止しました。もう一度開始を押してください。"},
             {"▶ 시작", "▶ Start", "▶ 开始", "▶ 開始"},
