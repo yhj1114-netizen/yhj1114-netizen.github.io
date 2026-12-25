@@ -107,6 +107,11 @@ public class MainActivity extends Activity {
     private volatile String lastGeminiError = "";
     private long lastFailAt = 0;
     private String liveSrc = "";
+    // 잠깐 끊긴 말을 한 문단으로 모아 두는 곳
+    private String pending = "";     // 인식이 끝난 조각들
+    private String partial = "";     // 지금 말하는 중인 조각
+    private long lastHeard = 0;
+    private static final int MAX_PARAGRAPH = 600;   // 너무 길면 끊어서 번역
     private String liveTr = "";
     private boolean partialBusy = false;
     private long lastPartialTr = 0;
@@ -287,7 +292,9 @@ public class MainActivity extends Activity {
             recognizer = null;
         }
         closeBtMic();
-        if (!liveSrc.isEmpty()) commit(liveSrc);
+        String rest = join(pending, partial);
+        if (!rest.isEmpty()) commit(rest);
+        pending = ""; partial = "";
         liveSrc = ""; liveTr = "";
         levelView.setText("");
         setStatus("멈췄어요");
@@ -447,7 +454,8 @@ public class MainActivity extends Activity {
                     setStatus("이 언어는 음성 인식이 지원되지 않아요. 폰 설정에서 음성 인식 언어를 내려받아 주세요.");
                     return;
                 default: // 말이 없었거나(no match / timeout) 그 밖의 경우: 그냥 다시 듣기
-                    if (!liveSrc.isEmpty()) { commit(liveSrc); liveSrc = ""; liveTr = ""; render(); }
+                    if (!partial.isEmpty()) { pending = join(pending, partial); partial = ""; updateLive(false); }
+                    scheduleFlush();
                     restart(100, false);
             }
         }
@@ -455,35 +463,83 @@ public class MainActivity extends Activity {
         public void onPartialResults(Bundle r) {
             String s = first(r);
             if (s == null || s.isEmpty()) return;
-            liveSrc = s;
-            render();
-            // 말하는 도중에도 0.8초마다 미리 번역해서 보여주기
-            long now = System.currentTimeMillis();
-            if (!partialBusy && now - lastPartialTr > 800) {
-                partialBusy = true;
-                lastPartialTr = now;
-                final String asked = s;
-                translate(asked, out -> {
-                    partialBusy = false;
-                    if (out != null && liveSrc.startsWith(asked.substring(0, Math.min(asked.length(), 5)))) {
-                        liveTr = out;
-                        render();
-                    }
-                });
-            }
+            partial = s;
+            lastHeard = System.currentTimeMillis();
+            updateLive(true);
         }
 
         public void onResults(Bundle r) {
             String s = first(r);
-            if (s == null || s.isEmpty()) s = liveSrc;
-            liveSrc = ""; liveTr = "";
-            if (s != null && !s.isEmpty()) commit(s);
-            render();
+            if (s == null || s.isEmpty()) s = partial;
+            partial = "";
+            if (s != null && !s.isEmpty()) {
+                pending = join(pending, s);
+                lastHeard = System.currentTimeMillis();
+            }
+            updateLive(true);
+            scheduleFlush();
             restart(50, false);
         }
 
         public void onEvent(int type, Bundle p) { }
     };
+
+    // ───────── 끊긴 말 이어 붙이기 ─────────
+
+    private int gapMs() { return prefs.getInt("gap", 2500); }
+
+    private String join(String a, String b) {
+        if (a == null || a.isEmpty()) return b == null ? "" : b;
+        if (b == null || b.isEmpty()) return a;
+        String c = srcCode();
+        boolean noSpace = c.equals("ja") || c.equals("zh") || c.equals("th");
+        return noSpace ? a + b : a + " " + b;
+    }
+
+    /** 화면 아래쪽 '말하는 중' 미리보기 갱신 (모인 문단 + 지금 조각) */
+    private void updateLive(boolean preview) {
+        liveSrc = join(pending, partial);
+        if (liveSrc.isEmpty()) liveTr = "";
+        render();
+        if (!preview || liveSrc.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        if (!partialBusy && now - lastPartialTr > 800) {
+            partialBusy = true;
+            lastPartialTr = now;
+            final String asked = liveSrc;
+            translate(asked, out -> {
+                partialBusy = false;
+                if (out != null && liveSrc.startsWith(asked.substring(0, Math.min(asked.length(), 5)))) {
+                    liveTr = out;
+                    render();
+                }
+            });
+        }
+    }
+
+    private final Runnable flushCheck = this::flush;
+
+    private void scheduleFlush() {
+        ui.removeCallbacks(flushCheck);
+        ui.postDelayed(flushCheck, 300);
+    }
+
+    /** 말이 충분히 멈췄으면(또는 문단이 너무 길면) 모인 문단을 한꺼번에 번역 */
+    private void flush() {
+        if (pending.isEmpty()) return;
+        long quiet = System.currentTimeMillis() - lastHeard;
+        boolean tooLong = pending.length() >= MAX_PARAGRAPH;
+        if (tooLong || (partial.isEmpty() && quiet >= gapMs())) {
+            String para = pending;
+            pending = "";
+            liveTr = "";
+            commit(para);
+            updateLive(false);
+        } else {
+            ui.removeCallbacks(flushCheck);
+            ui.postDelayed(flushCheck, 300);
+        }
+    }
 
     private static String first(Bundle r) {
         ArrayList<String> list = r.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
@@ -594,6 +650,7 @@ public class MainActivity extends Activity {
         p.append("당신은 회의 실시간 통역사입니다. 음성 인식으로 받아 적은 ").append(srcName)
          .append(" 문장을 자연스러운 ").append(tgtName).append("로 번역하세요.\n")
          .append("- 음성 인식 오류가 있을 수 있으니, 앞 문맥을 보고 명백한 오인식은 바로잡아 번역하세요.\n")
+         .append("- 말이 중간에 끊겨 문장 부호가 없거나 어색하게 이어져 있을 수 있으니, 의미가 자연스럽게 이어지도록 문장을 다듬어 번역하세요.\n")
          .append("- 설명, 따옴표, 원문 없이 '새 문장'의 번역만 출력하세요.\n\n");
         if (!ctx.isEmpty()) {
             p.append("[앞 문맥]\n");
@@ -687,6 +744,21 @@ public class MainActivity extends Activity {
         btBox.setChecked(prefs.getBoolean("btmic", true));
         box.addView(btBox);
 
+        TextView gLabel = new TextView(this);
+        gLabel.setText("\n말이 잠깐 끊겨도 한 문단으로 이어 붙이는 시간");
+        box.addView(gLabel);
+        RadioGroup gapRg = new RadioGroup(this);
+        int[] gaps = {1500, 2500, 4000};
+        String[] gapNames = {"1.5초 (빨리 번역, 더 자주 끊김)", "2.5초 (보통)", "4초 (문장이 덜 끊김, 조금 늦게 번역)"};
+        for (int gi = 0; gi < gaps.length; gi++) {
+            RadioButton rb = new RadioButton(this);
+            rb.setText(gapNames[gi]);
+            rb.setId(100 + gi);
+            gapRg.addView(rb);
+            if (gaps[gi] == prefs.getInt("gap", 2500)) gapRg.check(100 + gi);
+        }
+        box.addView(gapRg);
+
         TextView kLabel = new TextView(this);
         kLabel.setText("\nGemini API 키 (aistudio.google.com 에서 발급)");
         box.addView(kLabel);
@@ -722,6 +794,8 @@ public class MainActivity extends Activity {
                             .putString("key", keyEt.getText().toString().trim())
                             .putString("model", m.isEmpty() ? DEFAULT_MODEL : m)
                             .putBoolean("btmic", btBox.isChecked())
+                            .putInt("gap", gapRg.getCheckedRadioButtonId() >= 100
+                                    ? gaps[gapRg.getCheckedRadioButtonId() - 100] : 2500)
                             .apply();
                     btMicBox.setChecked(btBox.isChecked());
                     updateSettingsLabel();
