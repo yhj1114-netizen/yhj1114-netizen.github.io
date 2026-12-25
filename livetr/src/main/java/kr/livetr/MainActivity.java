@@ -107,6 +107,7 @@ public class MainActivity extends Activity {
     private final SpannableStringBuilder transcript = new SpannableStringBuilder();
     private final StringBuilder curSrc = new StringBuilder();
     private final StringBuilder curTr = new StringBuilder();
+    private final StringBuilder log = new StringBuilder();   // 저장용 전체 기록 (화면에서 잘려도 유지)
     private long lastText = 0;
 
     // 연결
@@ -195,7 +196,9 @@ public class MainActivity extends Activity {
                 new LinearLayout.LayoutParams(0, dp(40), 1));
         row2.addView(smallButton("가+", v -> { textSize = Math.min(48, textSize + 2); saveSize(); rebuildStyles(); }),
                 new LinearLayout.LayoutParams(0, dp(40), 1));
-        row2.addView(smallButton("지우기", v -> { transcript.clear(); follow = true; jumpBtn.setVisibility(View.GONE); render(); }),
+        row2.addView(smallButton("저장", v -> saveScript()),
+                new LinearLayout.LayoutParams(0, dp(40), 1));
+        row2.addView(smallButton("지우기", v -> confirmClear()),
                 new LinearLayout.LayoutParams(0, dp(40), 1));
         row2.addView(smallButton("넓게", v -> setControlsVisible(false)),
                 new LinearLayout.LayoutParams(0, dp(40), 1));
@@ -667,7 +670,11 @@ public class MainActivity extends Activity {
         curSrc.setLength(0);
         curTr.setLength(0);
         if (s.isEmpty() && t.isEmpty()) return;
-        int start = transcript.length();
+        log.append("[").append(new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.KOREA)
+                .format(new java.util.Date())).append("]\n");
+        if (!s.isEmpty()) log.append(s).append("\n");
+        if (!t.isEmpty()) log.append("→ ").append(t).append("\n");
+        log.append("\n");
         if (!s.isEmpty()) transcript.append(styled(s + "\n", Color.GRAY, textSize - 6, false));
         if (!t.isEmpty()) transcript.append(styled(t + "\n", Color.WHITE, textSize, true));
         transcript.append("\n");
@@ -719,6 +726,85 @@ public class MainActivity extends Activity {
             scroll.scrollTo(0, Math.max(0, child.getBottom() - scroll.getHeight()));
             scroll.post(() -> programmaticScroll = false);
         });
+    }
+
+    // ───────── 스크립트 저장 ─────────
+
+    private void confirmClear() {
+        if (log.length() == 0 && transcript.length() == 0) return;
+        new AlertDialog.Builder(this)
+                .setMessage("화면의 자막을 지울까요?\n저장하지 않은 내용은 사라져요.")
+                .setPositiveButton("저장하고 지우기", (d, w) -> { if (saveScript()) clearAll(); })
+                .setNeutralButton("그냥 지우기", (d, w) -> clearAll())
+                .setNegativeButton("취소", null)
+                .show();
+    }
+
+    private void clearAll() {
+        transcript.clear();
+        log.setLength(0);
+        follow = true;
+        jumpBtn.setVisibility(View.GONE);
+        render();
+    }
+
+    /** 지금까지의 원문+번역을 '다운로드/실시간번역' 폴더에 텍스트 파일로 저장 */
+    private boolean saveScript() {
+        closeParagraph();
+        render();
+        if (log.length() == 0) { setStatus("저장할 자막이 아직 없어요"); return false; }
+        java.util.Date now = new java.util.Date();
+        String stamp = new java.text.SimpleDateFormat("yyyy-MM-dd_HHmm", java.util.Locale.KOREA).format(now);
+        String fileName = "번역_" + stamp + ".txt";
+        String header = "실시간 번역 기록\n"
+                + new java.text.SimpleDateFormat("yyyy년 M월 d일 HH:mm", java.util.Locale.KOREA).format(now) + "\n"
+                + "입력: " + SRC_LANGS[srcSpin.getSelectedItemPosition()][0]
+                + "  →  번역: " + LANGS[tgtSpin.getSelectedItemPosition()][0] + "\n"
+                + "────────────────────\n\n";
+        byte[] data = (header + log).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        try {
+            android.net.Uri uri;
+            String where;
+            if (Build.VERSION.SDK_INT >= 29) {
+                android.content.ContentValues cv = new android.content.ContentValues();
+                cv.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, fileName);
+                cv.put(android.provider.MediaStore.Downloads.MIME_TYPE, "text/plain");
+                cv.put(android.provider.MediaStore.Downloads.RELATIVE_PATH,
+                        android.os.Environment.DIRECTORY_DOWNLOADS + "/실시간번역");
+                uri = getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                if (uri == null) throw new Exception("파일을 만들지 못했어요");
+                try (java.io.OutputStream os = getContentResolver().openOutputStream(uri)) { os.write(data); }
+                where = "다운로드 > 실시간번역 > " + fileName;
+            } else {
+                java.io.File dir = new java.io.File(getExternalFilesDir(null), "실시간번역");
+                dir.mkdirs();
+                java.io.File f = new java.io.File(dir, fileName);
+                try (java.io.FileOutputStream os = new java.io.FileOutputStream(f)) { os.write(data); }
+                uri = null;
+                where = f.getAbsolutePath();
+            }
+            final android.net.Uri fu = uri;
+            AlertDialog.Builder bld = new AlertDialog.Builder(this)
+                    .setTitle("저장했어요")
+                    .setMessage(where + "\n\n내 파일 앱의 '다운로드' 폴더에서 볼 수 있어요.")
+                    .setPositiveButton("확인", null);
+            if (fu != null) {
+                bld.setNeutralButton("공유하기", (d, w) -> {
+                    Intent share = new Intent(Intent.ACTION_SEND)
+                            .setType("text/plain")
+                            .putExtra(Intent.EXTRA_STREAM, fu)
+                            .putExtra(Intent.EXTRA_SUBJECT, fileName)
+                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivity(Intent.createChooser(share, "번역 기록 보내기"));
+                });
+            }
+            bld.show();
+            setStatus("저장했어요: " + where);
+            return true;
+        } catch (Exception e) {
+            setStatus("저장하지 못했어요: " + shorten(e.getMessage()));
+            return false;
+        }
     }
 
     // ───────── 설정 ─────────
