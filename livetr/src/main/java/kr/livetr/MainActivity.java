@@ -122,7 +122,10 @@ public class MainActivity extends Activity {
         am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
 
         prefs = getSharedPreferences("settings", MODE_PRIVATE);
-        if (OLD_DEFAULT.equals(prefs.getString("model", ""))) prefs.edit().putString("model", DEFAULT_MODEL).apply();
+        if (!prefs.getBoolean("migrated13", false)) {
+            if (OLD_DEFAULT.equals(prefs.getString("model", ""))) prefs.edit().putString("model", DEFAULT_MODEL).apply();
+            prefs.edit().putBoolean("migrated13", true).apply();
+        }
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -613,6 +616,7 @@ public class MainActivity extends Activity {
 
     private static final String DEFAULT_MODEL = "gemini-flash-lite-latest";
     private static final String OLD_DEFAULT = "gemini-flash-latest";
+    private static final String FLASH_MODEL = "gemini-flash-latest";
 
     private static final String[] BACKUP_MODELS = {"gemini-2.5-flash-lite", "gemini-flash-latest"};
 
@@ -703,6 +707,49 @@ public class MainActivity extends Activity {
         return r;
     }
 
+    /** API 키로 쓸 수 있는 Gemini 텍스트 모델 목록: {이름, 표시 이름} */
+    private ArrayList<String[]> listModels(String key) throws Exception {
+        ArrayList<String[]> out = new ArrayList<>();
+        String pageToken = "";
+        for (int page = 0; page < 5; page++) {
+            URL url = new URL("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200"
+                    + (pageToken.isEmpty() ? "" : "&pageToken=" + pageToken));
+            HttpURLConnection c = (HttpURLConnection) url.openConnection();
+            c.setConnectTimeout(8000);
+            c.setReadTimeout(15000);
+            c.setRequestProperty("x-goog-api-key", key);
+            int code = c.getResponseCode();
+            String resp = readAll(code < 300 ? c.getInputStream() : c.getErrorStream());
+            c.disconnect();
+            if (code >= 300) throw new Exception("HTTP " + code);
+            JSONObject j = new JSONObject(resp);
+            JSONArray arr = j.optJSONArray("models");
+            if (arr != null) for (int i = 0; i < arr.length(); i++) {
+                JSONObject m = arr.getJSONObject(i);
+                String name = m.optString("name").replace("models/", "");
+                if (!name.startsWith("gemini")) continue;
+                String low = name.toLowerCase();
+                if (low.contains("image") || low.contains("tts") || low.contains("audio")
+                        || low.contains("embedding") || low.contains("live")) continue;
+                JSONArray meth = m.optJSONArray("supportedGenerationMethods");
+                boolean gen = false;
+                if (meth != null) for (int k = 0; k < meth.length(); k++)
+                    if ("generateContent".equals(meth.optString(k))) gen = true;
+                if (!gen) continue;
+                out.add(new String[]{name, m.optString("displayName", name)});
+            }
+            pageToken = j.optString("nextPageToken", "");
+            if (pageToken.isEmpty()) break;
+        }
+        // Flash 계열을 위로
+        out.sort((a, b) -> {
+            int fa = a[0].contains("flash") ? 0 : 1, fb = b[0].contains("flash") ? 0 : 1;
+            if (fa != fb) return fa - fb;
+            return b[0].compareTo(a[0]);
+        });
+        return out;
+    }
+
     private static String readAll(InputStream is) throws Exception {
         if (is == null) return "";
         java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
@@ -768,13 +815,73 @@ public class MainActivity extends Activity {
         keyEt.setText(prefs.getString("key", ""));
         box.addView(keyEt);
 
+        TextView qLabel = new TextView(this);
+        qLabel.setText("\nGemini 모델 선택");
+        box.addView(qLabel);
+        RadioGroup qRg = new RadioGroup(this);
+        RadioButton qLite = new RadioButton(this);
+        qLite.setText("빠름 (Flash-Lite) – 빨리 나오고 덜 붐빔");
+        qLite.setId(201);
+        RadioButton qFlash = new RadioButton(this);
+        qFlash.setText("더 좋은 번역 (Flash) – 조금 느리고 붐빌 때가 있음");
+        qFlash.setId(202);
+        RadioButton qOther = new RadioButton(this);
+        qOther.setText("직접 고르기 (아래 목록에서)");
+        qOther.setId(203);
+        qRg.addView(qLite);
+        qRg.addView(qFlash);
+        qRg.addView(qOther);
+        box.addView(qRg);
+
         TextView mLabel = new TextView(this);
-        mLabel.setText("\n모델 이름 (보통은 그대로 두세요)");
+        mLabel.setText("\n지금 쓸 모델 이름");
         box.addView(mLabel);
         EditText modelEt = new EditText(this);
         modelEt.setInputType(InputType.TYPE_CLASS_TEXT);
         modelEt.setText(prefs.getString("model", DEFAULT_MODEL));
         box.addView(modelEt);
+
+        Button listBtn = new Button(this);
+        listBtn.setText("내 키로 쓸 수 있는 모델 목록 불러오기");
+        listBtn.setAllCaps(false);
+        listBtn.setOnClickListener(v -> {
+            String k = keyEt.getText().toString().trim();
+            if (k.isEmpty()) k = prefs.getString("key", "");
+            if (k.isEmpty()) { listBtn.setText("먼저 API 키를 넣어 주세요"); return; }
+            listBtn.setText("불러오는 중…");
+            final String key = k;
+            net.execute(() -> {
+                ArrayList<String[]> models = new ArrayList<>();
+                String err = null;
+                try { models = listModels(key); } catch (Exception e) { err = e.getMessage(); }
+                final ArrayList<String[]> fm = models;
+                final String fe = err;
+                ui.post(() -> {
+                    listBtn.setText("내 키로 쓸 수 있는 모델 목록 불러오기");
+                    if (fe != null || fm.isEmpty()) {
+                        listBtn.setText("목록을 못 불러왔어요: " + shorten(fe));
+                        return;
+                    }
+                    String[] labels = new String[fm.size()];
+                    for (int i = 0; i < fm.size(); i++) labels[i] = fm.get(i)[1] + "\n" + fm.get(i)[0];
+                    new AlertDialog.Builder(this)
+                            .setTitle("모델 고르기 (Flash 계열 추천)")
+                            .setItems(labels, (d2, which) -> {
+                                modelEt.setText(fm.get(which)[0]);
+                                qRg.check(203);
+                            })
+                            .show();
+                });
+            });
+        });
+        box.addView(listBtn);
+
+        String curModel = prefs.getString("model", DEFAULT_MODEL);
+        qRg.check(curModel.equals(DEFAULT_MODEL) ? 201 : curModel.equals(FLASH_MODEL) ? 202 : 203);
+        qRg.setOnCheckedChangeListener((g, id) -> {
+            if (id == 201) modelEt.setText(DEFAULT_MODEL);
+            else if (id == 202) modelEt.setText(FLASH_MODEL);
+        });
 
         TextView note = new TextView(this);
         note.setText("\n키는 이 폰 안에만 저장돼요. 말하는 도중의 미리보기는 폰 내장 번역, 문장이 끝나면 Gemini 번역으로 바뀌어요.");
@@ -791,7 +898,8 @@ public class MainActivity extends Activity {
                     String m = modelEt.getText().toString().trim();
                     prefs.edit()
                             .putBoolean("gemini", rg.getCheckedRadioButtonId() == 2)
-                            .putString("key", keyEt.getText().toString().trim())
+                            .putString("key", keyEt.getText().toString().trim().isEmpty()
+                                    ? prefs.getString("key", "") : keyEt.getText().toString().trim())
                             .putString("model", m.isEmpty() ? DEFAULT_MODEL : m)
                             .putBoolean("btmic", btBox.isChecked())
                             .putInt("gap", gapRg.getCheckedRadioButtonId() >= 100
