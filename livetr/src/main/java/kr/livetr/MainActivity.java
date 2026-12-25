@@ -86,6 +86,9 @@ public class MainActivity extends Activity {
     private CheckBox btMicBox;
     private Button startBtn, settingsBtn, miniStart;
     private LinearLayout controls, miniBar;
+    private Button jumpBtn;
+    private boolean follow = true;            // 최신 자막 따라가기
+    private boolean programmaticScroll = false;
     private TextView statusView, levelView, transcriptView, liveView;
     private ScrollView scroll;
 
@@ -169,7 +172,7 @@ public class MainActivity extends Activity {
                 new LinearLayout.LayoutParams(0, dp(40), 1));
         btnRow.addView(smallButton("가+", v -> { textSize = Math.min(48, textSize + 2); saveSize(); render(); }),
                 new LinearLayout.LayoutParams(0, dp(40), 1));
-        btnRow.addView(smallButton("지우기", v -> { transcript.clear(); render(); }),
+        btnRow.addView(smallButton("지우기", v -> { transcript.clear(); follow = true; jumpBtn.setVisibility(View.GONE); render(); }),
                 new LinearLayout.LayoutParams(0, dp(40), 1));
         btnRow.addView(smallButton("넓게", v -> setControlsVisible(false)),
                 new LinearLayout.LayoutParams(0, dp(40), 1));
@@ -221,7 +224,25 @@ public class MainActivity extends Activity {
         inner.addView(transcriptView);
         inner.addView(liveView);
         scroll.addView(inner);
-        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        // 위로 올려 읽는 중이면 자동으로 안 내려감. 맨 아래로 내리면 다시 따라감.
+        android.widget.FrameLayout frame = new android.widget.FrameLayout(this);
+        frame.addView(scroll, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        jumpBtn = smallButton("▼ 최신으로", v -> { follow = true; jumpBtn.setVisibility(View.GONE); scrollToEnd(); });
+        jumpBtn.setTextSize(14);
+        android.widget.FrameLayout.LayoutParams jp = new android.widget.FrameLayout.LayoutParams(-2, dp(40),
+                android.view.Gravity.BOTTOM | android.view.Gravity.END);
+        jp.setMargins(0, 0, dp(8), dp(8));
+        jumpBtn.setVisibility(View.GONE);
+        frame.addView(jumpBtn, jp);
+        root.addView(frame, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        scroll.setOnScrollChangeListener((v, x, y, ox, oy) -> {
+            if (programmaticScroll) return;
+            boolean bottom = isAtBottom();
+            if (bottom) { follow = true; jumpBtn.setVisibility(View.GONE); }
+            else if (y < oy) { follow = false; }   // 손가락으로 위로 올림
+        });
 
         setContentView(root);
         setStatus("언어를 고르고 '시작'을 눌러 주세요. 이어폰 한쪽을 헤드셋 안쪽 귀에 끼우면 돼요.");
@@ -756,7 +777,8 @@ public class MainActivity extends Activity {
             if (!liveTr.isEmpty()) live.append(styled(liveTr, Color.rgb(170, 220, 255), textSize, true));
         }
         liveView.setText(live);
-        scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+        if (follow) scrollToEnd();
+        else if (jumpBtn != null) jumpBtn.setVisibility(View.VISIBLE);
     }
 
     private Button smallButton(String text, View.OnClickListener l) {
@@ -782,6 +804,23 @@ public class MainActivity extends Activity {
     private void refreshStartLabels() {
         startBtn.setText(listening ? "■ 멈춤" : "▶ 시작");
         if (miniStart != null) miniStart.setText(listening ? "■ 멈춤" : "▶ 시작");
+    }
+
+    private boolean isAtBottom() {
+        View child = scroll.getChildAt(0);
+        if (child == null) return true;
+        int diff = child.getBottom() - (scroll.getHeight() + scroll.getScrollY());
+        return diff <= dp(40);
+    }
+
+    private void scrollToEnd() {
+        scroll.post(() -> {
+            View child = scroll.getChildAt(0);
+            if (child == null) return;
+            programmaticScroll = true;
+            scroll.scrollTo(0, Math.max(0, child.getBottom() - scroll.getHeight()));
+            scroll.post(() -> programmaticScroll = false);
+        });
     }
 
     private void saveSize() {
