@@ -351,13 +351,13 @@ public class MainActivity extends Activity {
             @Override public void onMessage(WebSocket w, ByteString bytes) { handle(my, bytes.utf8()); }
             @Override public void onClosing(WebSocket w, int code, String reason) {
                 try { w.close(1000, null); } catch (Exception ignored) { }
-                ui.post(() -> onClosed(my, code, reason));
+                ui.post(() -> sessionEnded(my, code, reason));
             }
             @Override public void onFailure(WebSocket w, Throwable t, Response r) {
                 String msg = t.getMessage();
                 if (r != null) msg = "HTTP " + r.code() + " " + msg;
                 final String fm = msg;
-                ui.post(() -> onClosed(my, -1, fm));
+                ui.post(() -> sessionEnded(my, -1, fm));
             }
         });
     }
@@ -410,7 +410,7 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) { }
     }
 
-    private void onClosed(int my, int code, String reason) {
+    private void sessionEnded(int my, int code, String reason) {
         if (my != sessionNo || !listening) return;
         wsReady = false;
         lastError = (code >= 0 ? "코드 " + code + " " : "") + (reason == null ? "" : reason);
