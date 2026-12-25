@@ -1,0 +1,464 @@
+package kr.livetr;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.speech.RecognitionListener;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.AbsoluteSizeSpan;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.StyleSpan;
+import android.view.View;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Spinner;
+import android.widget.TextView;
+
+import com.google.mlkit.common.model.DownloadConditions;
+import com.google.mlkit.nl.translate.Translation;
+import com.google.mlkit.nl.translate.Translator;
+import com.google.mlkit.nl.translate.TranslatorOptions;
+
+import java.util.ArrayList;
+
+/**
+ * 블루투스 이어폰 마이크로 들어오는 말(예: 회의 헤드셋 소리)을
+ * 계속 받아 적고, 바로 번역해서 화면 자막으로 보여주는 앱.
+ */
+public class MainActivity extends Activity {
+
+    // 화면 이름, 음성인식 언어 코드, 번역(ML Kit) 언어 코드
+    private static final String[][] LANGS = {
+            {"영어", "en-US", "en"},
+            {"한국어", "ko-KR", "ko"},
+            {"일본어", "ja-JP", "ja"},
+            {"중국어(간체)", "zh-CN", "zh"},
+            {"스페인어", "es-ES", "es"},
+            {"프랑스어", "fr-FR", "fr"},
+            {"독일어", "de-DE", "de"},
+            {"베트남어", "vi-VN", "vi"},
+            {"태국어", "th-TH", "th"},
+            {"인도네시아어", "id-ID", "id"},
+            {"러시아어", "ru-RU", "ru"},
+            {"이탈리아어", "it-IT", "it"},
+            {"포르투갈어", "pt-BR", "pt"},
+    };
+
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private AudioManager am;
+
+    private Spinner srcSpin, tgtSpin;
+    private CheckBox btMicBox;
+    private Button startBtn;
+    private TextView statusView, levelView, transcriptView, liveView;
+    private ScrollView scroll;
+
+    private SpeechRecognizer recognizer;
+    private Translator translator;
+    private boolean listening = false;
+    private boolean modelReady = false;
+    private int textSize = 22;
+
+    private final SpannableStringBuilder transcript = new SpannableStringBuilder();
+    private String liveSrc = "";
+    private String liveTr = "";
+    private boolean partialBusy = false;
+    private long lastPartialTr = 0;
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(12);
+        root.setPadding(pad, pad, pad, pad);
+
+        // 언어 선택 줄
+        LinearLayout langRow = new LinearLayout(this);
+        langRow.setOrientation(LinearLayout.HORIZONTAL);
+        String[] names = new String[LANGS.length];
+        for (int i = 0; i < LANGS.length; i++) names[i] = LANGS[i][0];
+        srcSpin = new Spinner(this);
+        srcSpin.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, names));
+        srcSpin.setSelection(0);
+        tgtSpin = new Spinner(this);
+        tgtSpin.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, names));
+        tgtSpin.setSelection(1);
+        TextView arrow = new TextView(this);
+        arrow.setText("  →  ");
+        arrow.setTextSize(18);
+        langRow.addView(srcSpin, new LinearLayout.LayoutParams(0, -2, 1));
+        langRow.addView(arrow);
+        langRow.addView(tgtSpin, new LinearLayout.LayoutParams(0, -2, 1));
+        root.addView(langRow);
+
+        AdapterView.OnItemSelectedListener langChanged = new AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                if (listening) { stopAll(); setStatus("언어가 바뀌어서 멈췄어요. 다시 시작을 눌러 주세요."); }
+            }
+            public void onNothingSelected(AdapterView<?> p) { }
+        };
+        srcSpin.setOnItemSelectedListener(langChanged);
+        tgtSpin.setOnItemSelectedListener(langChanged);
+
+        btMicBox = new CheckBox(this);
+        btMicBox.setText("블루투스 이어폰 마이크로 듣기 (끄면 폰 마이크)");
+        btMicBox.setChecked(true);
+        root.addView(btMicBox);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        startBtn = new Button(this);
+        startBtn.setText("시작");
+        startBtn.setTextSize(20);
+        startBtn.setOnClickListener(v -> { if (listening) stopAll(); else startAll(); });
+        Button smaller = new Button(this);
+        smaller.setText("글자 −");
+        smaller.setOnClickListener(v -> { textSize = Math.max(14, textSize - 2); render(); });
+        Button bigger = new Button(this);
+        bigger.setText("글자 +");
+        bigger.setOnClickListener(v -> { textSize = Math.min(40, textSize + 2); render(); });
+        Button clear = new Button(this);
+        clear.setText("지우기");
+        clear.setOnClickListener(v -> { transcript.clear(); render(); });
+        btnRow.addView(startBtn, new LinearLayout.LayoutParams(0, -2, 2));
+        btnRow.addView(smaller, new LinearLayout.LayoutParams(0, -2, 1));
+        btnRow.addView(bigger, new LinearLayout.LayoutParams(0, -2, 1));
+        btnRow.addView(clear, new LinearLayout.LayoutParams(0, -2, 1));
+        root.addView(btnRow);
+
+        statusView = new TextView(this);
+        statusView.setTextSize(14);
+        root.addView(statusView);
+        levelView = new TextView(this);
+        levelView.setTextSize(12);
+        root.addView(levelView);
+
+        scroll = new ScrollView(this);
+        LinearLayout inner = new LinearLayout(this);
+        inner.setOrientation(LinearLayout.VERTICAL);
+        transcriptView = new TextView(this);
+        transcriptView.setTextIsSelectable(true);
+        liveView = new TextView(this);
+        inner.addView(transcriptView);
+        inner.addView(liveView);
+        scroll.addView(inner);
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        setContentView(root);
+        setStatus("언어를 고르고 '시작'을 눌러 주세요. 이어폰 한쪽을 헤드셋 안쪽 귀에 끼우면 돼요.");
+
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 10);
+        }
+    }
+
+    // ───────── 시작 / 멈춤 ─────────
+
+    private void startAll() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 10);
+            return;
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            setStatus("이 폰에서 음성 인식을 쓸 수 없어요. 'Google' 앱과 '음성 인식 및 합성' 설정을 확인해 주세요.");
+            return;
+        }
+        listening = true;
+        startBtn.setText("멈춤");
+
+        if (btMicBox.isChecked()) {
+            boolean ok = openBtMic();
+            setStatus(ok ? "블루투스 이어폰 마이크 연결됨" : "블루투스 이어폰 마이크를 찾지 못해서 폰 마이크로 들어요");
+        } else {
+            closeBtMic();
+        }
+
+        prepareTranslator();
+        ui.postDelayed(this::startListening, 500); // 블루투스 통화 연결이 열릴 시간
+    }
+
+    private void stopAll() {
+        listening = false;
+        startBtn.setText("시작");
+        ui.removeCallbacksAndMessages(null);
+        if (recognizer != null) {
+            try { recognizer.cancel(); recognizer.destroy(); } catch (Exception ignored) { }
+            recognizer = null;
+        }
+        closeBtMic();
+        if (!liveSrc.isEmpty()) commit(liveSrc);
+        liveSrc = ""; liveTr = "";
+        levelView.setText("");
+        setStatus("멈췄어요");
+        render();
+    }
+
+    @Override
+    protected void onDestroy() {
+        stopAll();
+        if (translator != null) translator.close();
+        super.onDestroy();
+    }
+
+    // ───────── 블루투스 이어폰 마이크 ─────────
+
+    private boolean openBtMic() {
+        try { am.setMode(AudioManager.MODE_IN_COMMUNICATION); } catch (Exception ignored) { }
+        if (Build.VERSION.SDK_INT >= 31) {
+            for (AudioDeviceInfo d : am.getAvailableCommunicationDevices()) {
+                int t = d.getType();
+                if ((t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || t == AudioDeviceInfo.TYPE_BLE_HEADSET)
+                        && am.setCommunicationDevice(d)) return true;
+            }
+        }
+        try {
+            am.startBluetoothSco();
+            am.setBluetoothScoOn(true);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void closeBtMic() {
+        try { if (Build.VERSION.SDK_INT >= 31) am.clearCommunicationDevice(); } catch (Exception ignored) { }
+        try { am.setBluetoothScoOn(false); am.stopBluetoothSco(); } catch (Exception ignored) { }
+        try { am.setMode(AudioManager.MODE_NORMAL); } catch (Exception ignored) { }
+    }
+
+    /** 다른 앱(음성 인식 서비스 등)이 경로를 바꿔 놓으면 다시 이어폰으로 돌려놓기 */
+    private void keepBtMic() {
+        if (!btMicBox.isChecked() || Build.VERSION.SDK_INT < 31) return;
+        AudioDeviceInfo cur = am.getCommunicationDevice();
+        boolean bt = cur != null && (cur.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                || cur.getType() == AudioDeviceInfo.TYPE_BLE_HEADSET);
+        if (!bt || am.getMode() != AudioManager.MODE_IN_COMMUNICATION) openBtMic();
+    }
+
+    // ───────── 번역 ─────────
+
+    private String srcCode() { return LANGS[srcSpin.getSelectedItemPosition()][2]; }
+    private String tgtCode() { return LANGS[tgtSpin.getSelectedItemPosition()][2]; }
+    private String srcTag() { return LANGS[srcSpin.getSelectedItemPosition()][1]; }
+
+    private void prepareTranslator() {
+        if (translator != null) { translator.close(); translator = null; }
+        modelReady = false;
+        if (srcCode().equals(tgtCode())) { modelReady = true; return; }
+        translator = Translation.getClient(new TranslatorOptions.Builder()
+                .setSourceLanguage(srcCode())
+                .setTargetLanguage(tgtCode())
+                .build());
+        final Translator t = translator;
+        setStatus("번역 준비 중… (처음 한 번은 언어별 번역 파일 약 30MB를 내려받아요)");
+        t.downloadModelIfNeeded(new DownloadConditions.Builder().build())
+                .addOnSuccessListener(v -> {
+                    if (t != translator) return;
+                    modelReady = true;
+                    setStatus("듣는 중이에요");
+                })
+                .addOnFailureListener(e -> {
+                    if (t != translator) return;
+                    setStatus("번역 파일을 받지 못했어요. 인터넷 연결을 확인해 주세요. (원문 자막은 계속 나와요)");
+                });
+    }
+
+    private interface Done { void on(String s); }
+
+    private void translate(String text, Done done) {
+        if (srcCode().equals(tgtCode())) { done.on(text); return; }
+        if (translator == null || !modelReady) { done.on(null); return; }
+        translator.translate(text)
+                .addOnSuccessListener(done::on)
+                .addOnFailureListener(e -> done.on(null));
+    }
+
+    // ───────── 음성 인식 (끊기면 바로 다시 시작해서 계속 듣기) ─────────
+
+    private void startListening() {
+        if (!listening) return;
+        keepBtMic();
+        if (recognizer == null) {
+            recognizer = SpeechRecognizer.createSpeechRecognizer(this);
+            recognizer.setRecognitionListener(listener);
+        }
+        Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, srcTag());
+        i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+        i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+        i.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+        i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500);
+        i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500);
+        i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 10000);
+        try {
+            recognizer.startListening(i);
+        } catch (Exception e) {
+            restart(500, true);
+        }
+    }
+
+    private void restart(long delay, boolean recreate) {
+        if (!listening) return;
+        if (recreate && recognizer != null) {
+            try { recognizer.destroy(); } catch (Exception ignored) { }
+            recognizer = null;
+        }
+        ui.postDelayed(this::startListening, delay);
+    }
+
+    private final RecognitionListener listener = new RecognitionListener() {
+        public void onReadyForSpeech(Bundle p) {
+            if (modelReady) setStatus("듣는 중이에요");
+        }
+        public void onBeginningOfSpeech() { }
+        public void onRmsChanged(float db) {
+            int k = Math.max(0, Math.min(20, (int) ((db + 2) * 1.5f)));
+            StringBuilder sb = new StringBuilder("입력 ");
+            for (int j = 0; j < k; j++) sb.append('▮');
+            levelView.setText(sb);
+        }
+        public void onBufferReceived(byte[] buf) { }
+        public void onEndOfSpeech() { }
+
+        public void onError(int error) {
+            if (!listening) return;
+            switch (error) {
+                case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS:
+                    stopAll();
+                    setStatus("마이크 권한이 필요해요");
+                    return;
+                case SpeechRecognizer.ERROR_RECOGNIZER_BUSY:
+                case SpeechRecognizer.ERROR_CLIENT:
+                case SpeechRecognizer.ERROR_SERVER_DISCONNECTED:
+                    restart(400, true);
+                    return;
+                case SpeechRecognizer.ERROR_NETWORK:
+                case SpeechRecognizer.ERROR_NETWORK_TIMEOUT:
+                case SpeechRecognizer.ERROR_SERVER:
+                    setStatus("인터넷 연결이 불안정해요. 다시 시도하는 중…");
+                    restart(1500, false);
+                    return;
+                case SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED:
+                case SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE:
+                    stopAll();
+                    setStatus("이 언어는 음성 인식이 지원되지 않아요. 폰 설정에서 음성 인식 언어를 내려받아 주세요.");
+                    return;
+                default: // 말이 없었거나(no match / timeout) 그 밖의 경우: 그냥 다시 듣기
+                    if (!liveSrc.isEmpty()) { commit(liveSrc); liveSrc = ""; liveTr = ""; render(); }
+                    restart(100, false);
+            }
+        }
+
+        public void onPartialResults(Bundle r) {
+            String s = first(r);
+            if (s == null || s.isEmpty()) return;
+            liveSrc = s;
+            render();
+            // 말하는 도중에도 0.8초마다 미리 번역해서 보여주기
+            long now = System.currentTimeMillis();
+            if (!partialBusy && now - lastPartialTr > 800) {
+                partialBusy = true;
+                lastPartialTr = now;
+                final String asked = s;
+                translate(asked, out -> {
+                    partialBusy = false;
+                    if (out != null && liveSrc.startsWith(asked.substring(0, Math.min(asked.length(), 5)))) {
+                        liveTr = out;
+                        render();
+                    }
+                });
+            }
+        }
+
+        public void onResults(Bundle r) {
+            String s = first(r);
+            if (s == null || s.isEmpty()) s = liveSrc;
+            liveSrc = ""; liveTr = "";
+            if (s != null && !s.isEmpty()) commit(s);
+            render();
+            restart(50, false);
+        }
+
+        public void onEvent(int type, Bundle p) { }
+    };
+
+    private static String first(Bundle r) {
+        ArrayList<String> list = r.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+        return (list == null || list.isEmpty()) ? null : list.get(0);
+    }
+
+    // ───────── 자막 표시 ─────────
+
+    /** 끝난 문장 하나를 자막에 추가 (원문은 작게 회색, 번역은 크게) */
+    private void commit(final String src) {
+        final int start = transcript.length();
+        appendStyled(src + "\n", Color.GRAY, textSize - 6, false);
+        final int placeholderStart = transcript.length();
+        appendStyled("…\n\n", Color.WHITE, textSize, true);
+        translate(src, out -> {
+            String t = out == null ? (modelReady ? "(번역 실패)" : "(번역 준비 중)") : out;
+            int ph = placeholderStart;
+            if (ph + 3 <= transcript.length()
+                    && transcript.subSequence(ph, ph + 3).toString().equals("…\n\n")) {
+                transcript.replace(ph, ph + 3, "");
+                SpannableStringBuilder piece = styled(t + "\n\n", Color.WHITE, textSize, true);
+                transcript.insert(ph, piece);
+            }
+            render();
+        });
+    }
+
+    private void appendStyled(String s, int color, int size, boolean bold) {
+        transcript.append(styled(s, color, size, bold));
+    }
+
+    private SpannableStringBuilder styled(String s, int color, int size, boolean bold) {
+        SpannableStringBuilder sb = new SpannableStringBuilder(s);
+        sb.setSpan(new ForegroundColorSpan(color), 0, s.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.setSpan(new AbsoluteSizeSpan(size, true), 0, s.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        if (bold) sb.setSpan(new StyleSpan(Typeface.BOLD), 0, s.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return sb;
+    }
+
+    private void render() {
+        // 오래된 자막이 너무 길어지면 앞부분을 잘라 가볍게 유지
+        if (transcript.length() > 20000) transcript.delete(0, transcript.length() - 15000);
+        transcriptView.setText(transcript);
+        SpannableStringBuilder live = new SpannableStringBuilder();
+        if (!liveSrc.isEmpty()) {
+            live.append(styled(liveSrc + "\n", Color.rgb(140, 170, 200), textSize - 6, false));
+            if (!liveTr.isEmpty()) live.append(styled(liveTr, Color.rgb(170, 220, 255), textSize, true));
+        }
+        liveView.setText(live);
+        scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+    }
+
+    private void setStatus(String s) {
+        statusView.setText(s);
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+}

@@ -25,6 +25,7 @@ jobs:
         run: |
           cp app/build/outputs/apk/debug/app-debug.apk MicRelay.apk
           cp btmic/build/outputs/apk/debug/btmic-debug.apk BtMic.apk
+          cp livetr/build/outputs/apk/debug/livetr-debug.apk LiveTranslate.apk
       - uses: actions/upload-artifact@v4
         with:
           name: MicRelay-apk
@@ -45,3 +46,11 @@ jobs:
           body: 휴대폰에서 아래 BtMic.apk를 눌러 내려받아 설치하세요. 구글 번역 등 다른 앱의 마이크 입력을 블루투스 이어폰 마이크로 고정해요.
           prerelease: true
           files: BtMic.apk
+      - name: Publish LiveTranslate release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: livetr-latest
+          name: 이어폰 실시간 번역 (LiveTranslate)
+          body: 휴대폰에서 아래 LiveTranslate.apk를 눌러 내려받아 설치하세요. 블루투스 이어폰 마이크로 들어오는 말을 실시간 번역 자막으로 보여줘요.
+          prerelease: true
+          files: LiveTranslate.apk
