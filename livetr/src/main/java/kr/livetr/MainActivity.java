@@ -127,6 +127,10 @@ public class MainActivity extends Activity {
     private volatile boolean audioRunning = false;
     private Thread audioThread;
     private long lastLevelUi = 0;
+    private volatile float gain = 1f;        // 입력 크기 (1.0 ~ 5.0배)
+    private volatile int gate = 0;           // 작은 소리 무시 기준 (0 = 끔)
+    private volatile float lastRms = 0;
+    private long gateUntil = 0;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -134,6 +138,9 @@ public class MainActivity extends Activity {
         am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         prefs = getSharedPreferences("settings", MODE_PRIVATE);
         textSize = prefs.getInt("size", textSize);
+        gain = prefs.getFloat("gain", 1f);
+        gate = prefs.getInt("gate", 0);
+        I18n.lang = prefs.getInt("uiLang", 0);
         setupIndex = prefs.getInt("setupIndex", 0);
         if (setupIndex >= SETUPS.length) setupIndex = 0;
 
@@ -149,7 +156,7 @@ public class MainActivity extends Activity {
         row1.setOrientation(LinearLayout.HORIZONTAL);
         row1.setGravity(Gravity.CENTER_VERTICAL);
         String[] srcNames = new String[SRC_LANGS.length];
-        for (int i = 0; i < SRC_LANGS.length; i++) srcNames[i] = SRC_LANGS[i][0];
+        for (int i = 0; i < SRC_LANGS.length; i++) srcNames[i] = I18n.t(SRC_LANGS[i][0]);
         srcSpin = new Spinner(this);
         srcSpin.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, srcNames));
         srcSpin.setSelection(Math.min(prefs.getInt("src", 0), SRC_LANGS.length - 1));
@@ -157,7 +164,7 @@ public class MainActivity extends Activity {
             public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
                 if (pos != prefs.getInt("src", 0)) {
                     prefs.edit().putInt("src", pos).apply();
-                    if (listening) { stopAll(); setStatus("입력 언어가 바뀌어서 멈췄어요. 다시 시작을 눌러 주세요."); }
+                    if (listening) { stopAll(); setStatus(I18n.t("입력 언어가 바뀌어서 멈췄어요. 다시 시작을 눌러 주세요.")); }
                 }
             }
             public void onNothingSelected(AdapterView<?> p) { }
@@ -166,7 +173,7 @@ public class MainActivity extends Activity {
         lbl.setText(" → ");
         lbl.setTextSize(16);
         String[] names = new String[LANGS.length];
-        for (int i = 0; i < LANGS.length; i++) names[i] = LANGS[i][0];
+        for (int i = 0; i < LANGS.length; i++) names[i] = I18n.t(LANGS[i][0]);
         tgtSpin = new Spinner(this);
         tgtSpin.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, names));
         tgtSpin.setSelection(Math.min(prefs.getInt("tgt", 0), LANGS.length - 1));
@@ -174,7 +181,7 @@ public class MainActivity extends Activity {
             public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
                 if (pos != prefs.getInt("tgt", 0)) {
                     prefs.edit().putInt("tgt", pos).apply();
-                    if (listening) { stopAll(); setStatus("번역 언어가 바뀌어서 멈췄어요. 다시 시작을 눌러 주세요."); }
+                    if (listening) { stopAll(); setStatus(I18n.t("번역 언어가 바뀌어서 멈췄어요. 다시 시작을 눌러 주세요.")); }
                 }
             }
             public void onNothingSelected(AdapterView<?> p) { }
@@ -189,18 +196,18 @@ public class MainActivity extends Activity {
         // 2줄: 시작 + 작은 버튼들
         LinearLayout row2 = new LinearLayout(this);
         row2.setOrientation(LinearLayout.HORIZONTAL);
-        startBtn = smallButton("▶ 시작", v -> { if (listening) stopAll(); else startAll(); });
+        startBtn = smallButton(I18n.t("▶ 시작"), v -> { if (listening) stopAll(); else startAll(); });
         startBtn.setTextSize(16);
         row2.addView(startBtn, new LinearLayout.LayoutParams(0, dp(40), 2));
-        row2.addView(smallButton("가−", v -> { textSize = Math.max(14, textSize - 2); saveSize(); rebuildStyles(); }),
+        row2.addView(smallButton(I18n.t("가−"), v -> { textSize = Math.max(14, textSize - 2); saveSize(); rebuildStyles(); }),
                 new LinearLayout.LayoutParams(0, dp(40), 1));
-        row2.addView(smallButton("가+", v -> { textSize = Math.min(48, textSize + 2); saveSize(); rebuildStyles(); }),
+        row2.addView(smallButton(I18n.t("가+"), v -> { textSize = Math.min(48, textSize + 2); saveSize(); rebuildStyles(); }),
                 new LinearLayout.LayoutParams(0, dp(40), 1));
-        row2.addView(smallButton("저장", v -> saveScript()),
+        row2.addView(smallButton(I18n.t("저장"), v -> saveScript()),
                 new LinearLayout.LayoutParams(0, dp(40), 1));
-        row2.addView(smallButton("지우기", v -> confirmClear()),
+        row2.addView(smallButton(I18n.t("지우기"), v -> confirmClear()),
                 new LinearLayout.LayoutParams(0, dp(40), 1));
-        row2.addView(smallButton("넓게", v -> setControlsVisible(false)),
+        row2.addView(smallButton(I18n.t("넓게"), v -> setControlsVisible(false)),
                 new LinearLayout.LayoutParams(0, dp(40), 1));
         controls.addView(row2);
 
@@ -227,9 +234,9 @@ public class MainActivity extends Activity {
         // 메뉴 접었을 때
         miniBar = new LinearLayout(this);
         miniBar.setOrientation(LinearLayout.HORIZONTAL);
-        miniStart = smallButton("▶ 시작", v -> { if (listening) stopAll(); else startAll(); });
+        miniStart = smallButton(I18n.t("▶ 시작"), v -> { if (listening) stopAll(); else startAll(); });
         miniStart.setTextSize(12);
-        Button showMenu = smallButton("메뉴 ▾", v -> setControlsVisible(true));
+        Button showMenu = smallButton(I18n.t("메뉴 ▾"), v -> setControlsVisible(true));
         showMenu.setTextSize(12);
         miniBar.addView(miniStart, new LinearLayout.LayoutParams(0, dp(30), 1));
         miniBar.addView(showMenu, new LinearLayout.LayoutParams(0, dp(30), 1));
@@ -250,7 +257,7 @@ public class MainActivity extends Activity {
 
         FrameLayout frame = new FrameLayout(this);
         frame.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
-        jumpBtn = smallButton("▼ 최신으로", v -> { follow = true; jumpBtn.setVisibility(View.GONE); scrollToEnd(); });
+        jumpBtn = smallButton(I18n.t("▼ 최신으로"), v -> { follow = true; jumpBtn.setVisibility(View.GONE); scrollToEnd(); });
         jumpBtn.setTextSize(14);
         FrameLayout.LayoutParams jp = new FrameLayout.LayoutParams(-2, dp(40), Gravity.BOTTOM | Gravity.END);
         jp.setMargins(0, 0, dp(8), dp(8));
@@ -280,8 +287,8 @@ public class MainActivity extends Activity {
         setContentView(root);
         updateSettingsLabel();
         setStatus(prefs.getString("key", "").isEmpty()
-                ? "⚙ 설정에서 Gemini API 키를 넣어 주세요"
-                : "번역할 언어를 고르고 ▶ 시작을 눌러 주세요");
+                ? I18n.t("⚙ 설정에서 Gemini API 키를 넣어 주세요")
+                : I18n.t("번역할 언어를 고르고 ▶ 시작을 눌러 주세요"));
 
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 10);
@@ -294,7 +301,7 @@ public class MainActivity extends Activity {
 
     private void startAll() {
         if (prefs.getString("key", "").trim().isEmpty()) {
-            setStatus("⚙ 설정에서 Gemini API 키를 먼저 넣어 주세요");
+            setStatus(I18n.t("⚙ 설정에서 Gemini API 키를 먼저 넣어 주세요"));
             showSettings();
             return;
         }
@@ -308,21 +315,21 @@ public class MainActivity extends Activity {
         refreshStartLabels();
 
         if ("playback".equals(srcMode())) {
-            if (Build.VERSION.SDK_INT < 29) { stopAll(); setStatus("폰 소리 번역은 안드로이드 10 이상에서만 돼요"); return; }
+            if (Build.VERSION.SDK_INT < 29) { stopAll(); setStatus(I18n.t("폰 소리 번역은 안드로이드 10 이상에서만 돼요")); return; }
             if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                     != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 11);
             }
-            setStatus("다음 창에서 '시작'을 눌러 주세요 (소리만 받아요)");
+            setStatus(I18n.t("다음 창에서 '시작'을 눌러 주세요 (소리만 받아요)"));
             MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
             startActivityForResult(mpm.createScreenCaptureIntent(), 77);
             return;
         }
         if ("bt".equals(srcMode())) {
             boolean ok = openBtMic();
-            setStatus(ok ? "블루투스 이어폰 마이크 연결됨 – 번역 서버 연결 중…" : "블루투스 이어폰을 못 찾아서 폰 마이크로 들어요");
+            setStatus(ok ? I18n.t("블루투스 이어폰 마이크 연결됨 – 번역 서버 연결 중…") : I18n.t("블루투스 이어폰을 못 찾아서 폰 마이크로 들어요"));
         } else {
-            setStatus("번역 서버 연결 중…");
+            setStatus(I18n.t("번역 서버 연결 중…"));
         }
         connect();
         ui.postDelayed(this::startAudio, 500);
@@ -335,17 +342,17 @@ public class MainActivity extends Activity {
         if (req != 77) return;
         if (res != RESULT_OK || data == null) {
             stopAll();
-            setStatus("허용하지 않아서 시작하지 못했어요");
+            setStatus(I18n.t("허용하지 않아서 시작하지 못했어요"));
             return;
         }
         CaptureService.onReady = () -> ui.post(() -> {
             if (!listening) return;
-            setStatus("폰 소리 받는 중 – 번역 서버 연결 중… (유튜브로 가서 영상을 틀어 주세요)");
+            setStatus(I18n.t("폰 소리 받는 중 – 번역 서버 연결 중… (유튜브로 가서 영상을 틀어 주세요)"));
             connect();
             startAudio();
             ui.post(tick);
         });
-        CaptureService.onFail = () -> ui.post(() -> { stopAll(); setStatus("폰 소리를 받을 권한을 얻지 못했어요"); });
+        CaptureService.onFail = () -> ui.post(() -> { stopAll(); setStatus(I18n.t("폰 소리를 받을 권한을 얻지 못했어요")); });
         startForegroundService(new Intent(this, CaptureService.class).putExtra("code", res).putExtra("data", data));
     }
 
@@ -365,7 +372,7 @@ public class MainActivity extends Activity {
         closeParagraph();
         levelView.setText("");
         refreshStartLabels();
-        setStatus("멈췄어요");
+        setStatus(I18n.t("멈췄어요"));
         render();
     }
 
@@ -444,14 +451,14 @@ public class MainActivity extends Activity {
                     wsReady = true;
                     everReady = true;
                     prefs.edit().putInt("setupIndex", setupIndex).apply();
-                    String srcName = SRC_LANGS[srcSpin.getSelectedItemPosition()][0];
-                    setStatus("번역 중이에요 (" + SETUPS[setupIndex][0] + ", 입력: "
-                            + (hintsOff && srcSpin.getSelectedItemPosition() > 0 ? "자동 감지 – 지정이 거부됨" : srcName) + ")");
+                    String srcName = I18n.t(SRC_LANGS[srcSpin.getSelectedItemPosition()][0]);
+                    setStatus(I18n.t("번역 중이에요 (") + SETUPS[setupIndex][0] + I18n.t(", 입력: ")
+                            + (hintsOff && srcSpin.getSelectedItemPosition() > 0 ? I18n.t("자동 감지 – 지정이 거부됨") : srcName) + ")");
                 });
                 return;
             }
             if (j.has("goAway")) {   // 서버가 곧 연결을 끊겠다고 알림 → 새 연결로 이어가기
-                ui.post(() -> { if (my == sessionNo && listening) reconnect("연결 갱신"); });
+                ui.post(() -> { if (my == sessionNo && listening) reconnect(I18n.t("연결 갱신")); });
                 return;
             }
             JSONObject sc = j.optJSONObject("serverContent");
@@ -468,20 +475,20 @@ public class MainActivity extends Activity {
     private void sessionEnded(int my, int code, String reason) {
         if (my != sessionNo || !listening) return;
         wsReady = false;
-        lastError = (code >= 0 ? "코드 " + code + " " : "") + (reason == null ? "" : reason);
+        lastError = (code >= 0 ? I18n.t("코드 ") + code + " " : "") + (reason == null ? "" : reason);
         if (!everReady) {
             String r = String.valueOf(reason).toLowerCase();
             boolean keyProblem = r.contains("api key") || r.contains("permission") || r.contains("401")
                     || r.contains("403") || r.contains("unauthenticated");
             if (keyProblem) {
                 stopAll();
-                setStatus("API 키를 확인해 주세요: " + shorten(lastError));
+                setStatus(I18n.t("API 키를 확인해 주세요: ") + shorten(lastError));
                 return;
             }
             // 입력 언어 힌트를 서버가 거부했을 수 있음 → 힌트 없이 같은 방식으로 한 번 더
             if (!hintsOff && !SRC_LANGS[srcSpin.getSelectedItemPosition()][1].isEmpty()) {
                 hintsOff = true;
-                setStatus("입력 언어 지정 없이 다시 연결 중… (" + shorten(lastError) + ")");
+                setStatus(I18n.t("입력 언어 지정 없이 다시 연결 중… (") + shorten(lastError) + ")");
                 ui.postDelayed(this::connect, 300);
                 return;
             }
@@ -490,14 +497,14 @@ public class MainActivity extends Activity {
             if (setupIndex >= SETUPS.length) {
                 setupIndex = 0;
                 stopAll();
-                setStatus("번역 서버에 연결하지 못했어요: " + shorten(lastError));
+                setStatus(I18n.t("번역 서버에 연결하지 못했어요: ") + shorten(lastError));
                 return;
             }
-            setStatus("다른 방식으로 다시 연결 중… (" + shorten(lastError) + ")");
+            setStatus(I18n.t("다른 방식으로 다시 연결 중… (") + shorten(lastError) + ")");
             ui.postDelayed(this::connect, 300);
             return;
         }
-        reconnect("끊겨서 다시 연결 중 (" + shorten(lastError) + ")");
+        reconnect(I18n.t("끊겨서 다시 연결 중 (") + shorten(lastError) + ")");
     }
 
     private void reconnect(String why) {
@@ -526,7 +533,7 @@ public class MainActivity extends Activity {
         try {
             if ("playback".equals(mode)) {
                 MediaProjection mp = CaptureService.projection;
-                if (mp == null) throw new Exception("폰 소리 권한이 없어요");
+                if (mp == null) throw new Exception(I18n.t("폰 소리 권한이 없어요"));
                 AudioPlaybackCaptureConfiguration cfg = new AudioPlaybackCaptureConfiguration.Builder(mp)
                         .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                         .addMatchingUsage(AudioAttributes.USAGE_GAME)
@@ -558,7 +565,7 @@ public class MainActivity extends Activity {
             }
             rec.startRecording();
         } catch (Exception e) {
-            ui.post(() -> { stopAll(); setStatus("소리를 받지 못했어요: " + shorten(e.getMessage())); });
+            ui.post(() -> { stopAll(); setStatus(I18n.t("소리를 받지 못했어요: ") + shorten(e.getMessage())); });
             return;
         }
 
@@ -572,18 +579,35 @@ public class MainActivity extends Activity {
             }
             if (got <= 0) continue;
 
+            // 1) 소리 키우기 (설정의 '입력 크기')
+            float g = gain;
             double sum = 0;
             for (int i = 0; i + 1 < got; i += 2) {
-                short v = (short) ((chunk[i] & 0xff) | (chunk[i + 1] << 8));
+                int v = (short) ((chunk[i] & 0xff) | (chunk[i + 1] << 8));
+                if (g != 1f) {
+                    v = Math.round(v * g);
+                    if (v > 32767) v = 32767;
+                    if (v < -32768) v = -32768;
+                    chunk[i] = (byte) (v & 0xff);
+                    chunk[i + 1] = (byte) ((v >> 8) & 0xff);
+                }
                 sum += (double) v * v;
             }
             float rms = (float) Math.sqrt(sum / Math.max(1, got / 2));
+            lastRms = rms;
+
+            // 2) 작은 소리 무시 (설정의 '작은 소리 무시'): 기준보다 작으면 조용한 소리로 바꿔 보냄
             long now = System.currentTimeMillis();
+            int gt = gate;
+            if (gt <= 0 || rms >= gt) gateUntil = now + 800;
+            final boolean muted = gt > 0 && now >= gateUntil;
+            if (muted) java.util.Arrays.fill(chunk, 0, got, (byte) 0);
+
             if (now - lastLevelUi > 150) {
                 lastLevelUi = now;
                 final int k = Math.max(0, Math.min(20, (int) (rms / 150)));
                 ui.post(() -> {
-                    StringBuilder sb = new StringBuilder("입력 ");
+                    StringBuilder sb = new StringBuilder(muted ? "🔇 " : I18n.t("입력 "));
                     for (int j = 0; j < k; j++) sb.append('▮');
                     levelView.setText(sb);
                 });
@@ -733,10 +757,10 @@ public class MainActivity extends Activity {
     private void confirmClear() {
         if (log.length() == 0 && transcript.length() == 0) return;
         new AlertDialog.Builder(this)
-                .setMessage("화면의 자막을 지울까요?\n저장하지 않은 내용은 사라져요.")
-                .setPositiveButton("저장하고 지우기", (d, w) -> { if (saveScript()) clearAll(); })
-                .setNeutralButton("그냥 지우기", (d, w) -> clearAll())
-                .setNegativeButton("취소", null)
+                .setMessage(I18n.t("화면의 자막을 지울까요?\n저장하지 않은 내용은 사라져요."))
+                .setPositiveButton(I18n.t("저장하고 지우기"), (d, w) -> { if (saveScript()) clearAll(); })
+                .setNeutralButton(I18n.t("그냥 지우기"), (d, w) -> clearAll())
+                .setNegativeButton(I18n.t("취소"), (d, w) -> { gain = oldGain; gate = oldGate; })
                 .show();
     }
 
@@ -752,14 +776,14 @@ public class MainActivity extends Activity {
     private boolean saveScript() {
         closeParagraph();
         render();
-        if (log.length() == 0) { setStatus("저장할 자막이 아직 없어요"); return false; }
+        if (log.length() == 0) { setStatus(I18n.t("저장할 자막이 아직 없어요")); return false; }
         java.util.Date now = new java.util.Date();
         String stamp = new java.text.SimpleDateFormat("yyyy-MM-dd_HHmm", java.util.Locale.KOREA).format(now);
-        String fileName = "번역_" + stamp + ".txt";
-        String header = "실시간 번역 기록\n"
-                + new java.text.SimpleDateFormat("yyyy년 M월 d일 HH:mm", java.util.Locale.KOREA).format(now) + "\n"
-                + "입력: " + SRC_LANGS[srcSpin.getSelectedItemPosition()][0]
-                + "  →  번역: " + LANGS[tgtSpin.getSelectedItemPosition()][0] + "\n"
+        String fileName = I18n.t("번역_") + stamp + ".txt";
+        String header = I18n.t("실시간 번역 기록\n")
+                + new java.text.SimpleDateFormat(I18n.t("yyyy년 M월 d일 HH:mm"), java.util.Locale.KOREA).format(now) + "\n"
+                + I18n.t("입력: ") + I18n.t(SRC_LANGS[srcSpin.getSelectedItemPosition()][0])
+                + I18n.t("  →  번역: ") + I18n.t(LANGS[tgtSpin.getSelectedItemPosition()][0]) + "\n"
                 + "────────────────────\n\n";
         byte[] data = (header + log).getBytes(java.nio.charset.StandardCharsets.UTF_8);
         try {
@@ -770,13 +794,13 @@ public class MainActivity extends Activity {
                 cv.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, fileName);
                 cv.put(android.provider.MediaStore.Downloads.MIME_TYPE, "text/plain");
                 cv.put(android.provider.MediaStore.Downloads.RELATIVE_PATH,
-                        android.os.Environment.DIRECTORY_DOWNLOADS + "/실시간번역");
+                        android.os.Environment.DIRECTORY_DOWNLOADS + "/LiveTranslate");
                 uri = getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
-                if (uri == null) throw new Exception("파일을 만들지 못했어요");
+                if (uri == null) throw new Exception(I18n.t("파일을 만들지 못했어요"));
                 try (java.io.OutputStream os = getContentResolver().openOutputStream(uri)) { os.write(data); }
-                where = "다운로드 > 실시간번역 > " + fileName;
+                where = I18n.t("다운로드 > LiveTranslate > ") + fileName;
             } else {
-                java.io.File dir = new java.io.File(getExternalFilesDir(null), "실시간번역");
+                java.io.File dir = new java.io.File(getExternalFilesDir(null), "LiveTranslate");
                 dir.mkdirs();
                 java.io.File f = new java.io.File(dir, fileName);
                 try (java.io.FileOutputStream os = new java.io.FileOutputStream(f)) { os.write(data); }
@@ -785,24 +809,24 @@ public class MainActivity extends Activity {
             }
             final android.net.Uri fu = uri;
             AlertDialog.Builder bld = new AlertDialog.Builder(this)
-                    .setTitle("저장했어요")
-                    .setMessage(where + "\n\n내 파일 앱의 '다운로드' 폴더에서 볼 수 있어요.")
-                    .setPositiveButton("확인", null);
+                    .setTitle(I18n.t("저장했어요"))
+                    .setMessage(where + I18n.t("\n\n내 파일 앱의 '다운로드' 폴더에서 볼 수 있어요."))
+                    .setPositiveButton(I18n.t("확인"), null);
             if (fu != null) {
-                bld.setNeutralButton("공유하기", (d, w) -> {
+                bld.setNeutralButton(I18n.t("공유하기"), (d, w) -> {
                     Intent share = new Intent(Intent.ACTION_SEND)
                             .setType("text/plain")
                             .putExtra(Intent.EXTRA_STREAM, fu)
                             .putExtra(Intent.EXTRA_SUBJECT, fileName)
                             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                    startActivity(Intent.createChooser(share, "번역 기록 보내기"));
+                    startActivity(Intent.createChooser(share, I18n.t("번역 기록 보내기")));
                 });
             }
             bld.show();
-            setStatus("저장했어요: " + where);
+            setStatus(I18n.t("저장했어요: ") + where);
             return true;
         } catch (Exception e) {
-            setStatus("저장하지 못했어요: " + shorten(e.getMessage()));
+            setStatus(I18n.t("저장하지 못했어요: ") + shorten(e.getMessage()));
             return false;
         }
     }
@@ -816,10 +840,10 @@ public class MainActivity extends Activity {
         box.setPadding(pad, pad, pad, 0);
 
         TextView kLabel = new TextView(this);
-        kLabel.setText("Gemini API 키");
+        kLabel.setText(I18n.t("Gemini API 키"));
         box.addView(kLabel);
         TextView keyLink = new TextView(this);
-        android.text.SpannableString ls = new android.text.SpannableString("🔗 키 만들기·확인하러 가기 (Google AI Studio)");
+        android.text.SpannableString ls = new android.text.SpannableString(I18n.t("🔗 키 만들기·확인하러 가기 (Google AI Studio)"));
         ls.setSpan(new android.text.style.UnderlineSpan(), 0, ls.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         keyLink.setText(ls);
         keyLink.setTextColor(Color.rgb(120, 180, 255));
@@ -830,16 +854,16 @@ public class MainActivity extends Activity {
                 startActivity(new Intent(Intent.ACTION_VIEW,
                         android.net.Uri.parse("https://aistudio.google.com/app/apikey")));
             } catch (Exception e) {
-                setStatus("브라우저를 열지 못했어요: aistudio.google.com/app/apikey");
+                setStatus(I18n.t("브라우저를 열지 못했어요: aistudio.google.com/app/apikey"));
             }
         });
         box.addView(keyLink);
         TextView guide = new TextView(this);
-        guide.setText("1. 위 링크를 눌러 구글 계정으로 로그인해요.\n"
-                + "2. 'API 키 만들기'(Create API key)를 눌러요. 이미 만든 키가 보이면 그 키를 눌러도 돼요.\n"
-                + "3. 'AQ.'로 시작하는 키를 '키 복사'로 복사해요.\n"
-                + "4. 이 앱으로 돌아와 아래 칸에 붙여넣고 '저장'을 눌러요.\n"
-                + "※ 키는 비밀번호와 같아요. 채팅이나 캡처로 다른 사람에게 보내지 마세요.");
+        guide.setText(I18n.t("1. 위 링크를 눌러 구글 계정으로 로그인해요.\n")
+                + I18n.t("2. 'API 키 만들기'(Create API key)를 눌러요. 이미 만든 키가 보이면 그 키를 눌러도 돼요.\n")
+                + I18n.t("3. 'AQ.'로 시작하는 키를 '키 복사'로 복사해요.\n")
+                + I18n.t("4. 이 앱으로 돌아와 아래 칸에 붙여넣고 '저장'을 눌러요.\n")
+                + I18n.t("※ 키는 비밀번호와 같아요. 채팅이나 캡처로 다른 사람에게 보내지 마세요."));
         guide.setTextSize(13);
         guide.setLineSpacing(dp(2), 1f);
         guide.setPadding(0, 0, 0, dp(6));
@@ -847,16 +871,16 @@ public class MainActivity extends Activity {
         EditText keyEt = new EditText(this);
         keyEt.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         String saved = prefs.getString("key", "");
-        keyEt.setHint(saved.isEmpty() ? "키 붙여넣기" : "저장된 키 있음 (바꿀 때만 붙여넣기)");
+        keyEt.setHint(saved.isEmpty() ? I18n.t("키 붙여넣기") : I18n.t("저장된 키 있음 (바꿀 때만 붙여넣기)"));
         box.addView(keyEt);
 
         TextView sLabel = new TextView(this);
-        sLabel.setText("\n소리 받는 곳");
+        sLabel.setText(I18n.t("\n소리 받는 곳"));
         box.addView(sLabel);
         RadioGroup sRg = new RadioGroup(this);
-        String[][] opts = {{"bt", "블루투스 이어폰 마이크 (회의 헤드셋 소리)"},
-                {"phone", "폰 마이크"},
-                {"playback", "폰에서 나오는 소리 (유튜브 등)"}};
+        String[][] opts = {{"bt", I18n.t("블루투스 이어폰 마이크 (회의 헤드셋 소리)")},
+                {"phone", I18n.t("폰 마이크")},
+                {"playback", I18n.t("폰에서 나오는 소리 (유튜브 등)")}};
         for (int i = 0; i < opts.length; i++) {
             RadioButton rb = new RadioButton(this);
             rb.setText(opts[i][1]);
@@ -866,34 +890,112 @@ public class MainActivity extends Activity {
         }
         box.addView(sRg);
 
+        // 입력 크기 / 작은 소리 무시
+        TextView gLabel = new TextView(this);
+        box.addView(gLabel);
+        android.widget.SeekBar gainBar = new android.widget.SeekBar(this);
+        gainBar.setMax(8);                                   // 1.0 ~ 5.0배, 0.5 단위
+        gainBar.setProgress(Math.round((gain - 1f) * 2));
+        box.addView(gainBar);
+        TextView tLabel = new TextView(this);
+        box.addView(tLabel);
+        android.widget.SeekBar gateBar = new android.widget.SeekBar(this);
+        gateBar.setMax(30);                                  // 0 ~ 1500, 50 단위
+        gateBar.setProgress(gate / 50);
+        box.addView(gateBar);
+        TextView tHelp = new TextView(this);
+        tHelp.setTextSize(12);
+        tHelp.setText(I18n.t("말하지 않을 때 아래 '지금 소리' 숫자보다 조금 크게 맞추면 잡음이 안 넘어가요. 말소리까지 끊기면 낮춰 주세요."));
+        box.addView(tHelp);
+        TextView nowLv = new TextView(this);
+        nowLv.setTextSize(12);
+        box.addView(nowLv);
+        final Runnable[] lvTick = new Runnable[1];
+        lvTick[0] = () -> {
+            nowLv.setText(I18n.t("지금 소리: ") + (listening ? String.valueOf(Math.round(lastRms)) : I18n.t("시작하면 보여요")));
+            ui.postDelayed(lvTick[0], 300);
+        };
+        Runnable updLabels = () -> {
+            gLabel.setText(I18n.t("\n입력 크기 (소리 키우기): ") + (1 + gainBar.getProgress() * 0.5f) + I18n.t("배"));
+            int gv = gateBar.getProgress() * 50;
+            tLabel.setText(I18n.t("\n작은 소리 무시: ") + (gv == 0 ? I18n.t("끔") : String.valueOf(gv)));
+        };
+        updLabels.run();
+        android.widget.SeekBar.OnSeekBarChangeListener sl = new android.widget.SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(android.widget.SeekBar b, int v, boolean u) {
+                updLabels.run();
+                gain = 1 + gainBar.getProgress() * 0.5f;     // 실행 중에도 바로 적용
+                gate = gateBar.getProgress() * 50;
+            }
+            public void onStartTrackingTouch(android.widget.SeekBar b) { }
+            public void onStopTrackingTouch(android.widget.SeekBar b) { }
+        };
+        gainBar.setOnSeekBarChangeListener(sl);
+        gateBar.setOnSeekBarChangeListener(sl);
+
+        // 앱 언어
+        TextView aLabel = new TextView(this);
+        aLabel.setText(I18n.t("\n앱 언어"));
+        box.addView(aLabel);
+        RadioGroup langRg = new RadioGroup(this);
+        String[] uiLangs = {"한국어", "English", "中文", "日本語"};
+        for (int i = 0; i < uiLangs.length; i++) {
+            RadioButton rb = new RadioButton(this);
+            rb.setText(uiLangs[i]);
+            rb.setId(500 + i);
+            langRg.addView(rb);
+        }
+        langRg.check(500 + I18n.lang);
+        box.addView(langRg);
+
         TextView note = new TextView(this);
-        note.setText("\n키는 이 폰 안에만 저장되고, 앱을 업데이트해도 지워지지 않아요.");
+        note.setText(I18n.t("\n키는 이 폰 안에만 저장되고, 앱을 업데이트해도 지워지지 않아요."));
         note.setTextSize(12);
         box.addView(note);
 
         ScrollView sv = new ScrollView(this);
         sv.addView(box);
+        final float oldGain = gain;
+        final int oldGate = gate;
+        lvTick[0].run();
         new AlertDialog.Builder(this)
-                .setTitle("설정")
+                .setTitle(I18n.t("설정"))
                 .setView(sv)
-                .setPositiveButton("저장", (d, w) -> {
+                .setOnDismissListener(d -> ui.removeCallbacks(lvTick[0]))
+                .setPositiveButton(I18n.t("저장"), (d, w) -> {
                     String k = keyEt.getText().toString().trim();
                     SharedPreferences.Editor e = prefs.edit();
                     if (!k.isEmpty()) e.putString("key", k);   // 비워 두면 기존 키 유지
                     int id = sRg.getCheckedRadioButtonId();
-                    e.putString("srcMode", id >= 400 ? opts[id - 400][0] : "bt");
+                    String newSrc = id >= 400 ? opts[id - 400][0] : "bt";
+                    boolean srcChanged = !newSrc.equals(srcMode());
+                    e.putString("srcMode", newSrc);
+                    e.putFloat("gain", gain);
+                    e.putInt("gate", gate);
+                    int newLang = Math.max(0, langRg.getCheckedRadioButtonId() - 500);
+                    e.putInt("uiLang", newLang);
                     e.apply();
+                    if (newLang != I18n.lang) {           // 앱 언어가 바뀌면 화면을 새로 그림
+                        I18n.lang = newLang;
+                        if (listening) stopAll();
+                        recreate();
+                        return;
+                    }
+                    if (!srcChanged && k.isEmpty()) {   // 소리 조절만 바꾼 경우: 멈추지 않고 그대로
+                        updateSettingsLabel();
+                        setStatus(I18n.t("저장했어요"));
+                        return;
+                    }
                     updateSettingsLabel();
-                    if (listening) { stopAll(); setStatus("설정이 바뀌어서 멈췄어요. 다시 시작을 눌러 주세요."); }
-                    else setStatus(prefs.getString("key", "").isEmpty() ? "API 키를 넣어 주세요" : "저장했어요. ▶ 시작을 눌러 주세요");
+                    if (listening) { stopAll(); setStatus(I18n.t("설정이 바뀌어서 멈췄어요. 다시 시작을 눌러 주세요.")); }
+                    else setStatus(prefs.getString("key", "").isEmpty() ? I18n.t("API 키를 넣어 주세요") : I18n.t("저장했어요. ▶ 시작을 눌러 주세요"));
                 })
-                .setNegativeButton("취소", null)
+                .setNegativeButton(I18n.t("취소"), null)
                 .show();
     }
 
     private void updateSettingsLabel() {
-        String m = srcMode();
-        settingsBtn.setText("⚙ " + ("playback".equals(m) ? "폰 소리" : "phone".equals(m) ? "폰 마이크" : "이어폰"));
+        settingsBtn.setText(I18n.t("⚙ 설정"));
     }
 
     // ───────── 작은 도우미 ─────────
@@ -919,8 +1021,8 @@ public class MainActivity extends Activity {
     }
 
     private void refreshStartLabels() {
-        startBtn.setText(listening ? "■ 멈춤" : "▶ 시작");
-        miniStart.setText(listening ? "■ 멈춤" : "▶ 시작");
+        startBtn.setText(listening ? I18n.t("■ 멈춤") : I18n.t("▶ 시작"));
+        miniStart.setText(listening ? I18n.t("■ 멈춤") : I18n.t("▶ 시작"));
     }
 
     private void saveSize() { prefs.edit().putInt("size", textSize).apply(); }
