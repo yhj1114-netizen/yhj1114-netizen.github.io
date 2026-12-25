@@ -748,6 +748,16 @@ public class MainActivity extends Activity {
             }
         });
         box.addView(keyLink);
+        TextView guide = new TextView(this);
+        guide.setText("1. 위 링크를 눌러 구글 계정으로 로그인해요.\n"
+                + "2. 'API 키 만들기'(Create API key)를 눌러요. 이미 만든 키가 보이면 그 키를 눌러도 돼요.\n"
+                + "3. 'AQ.'로 시작하는 키를 '키 복사'로 복사해요.\n"
+                + "4. 이 앱으로 돌아와 아래 칸에 붙여넣고 '저장'을 눌러요.\n"
+                + "※ 키는 비밀번호와 같아요. 채팅이나 캡처로 다른 사람에게 보내지 마세요.");
+        guide.setTextSize(13);
+        guide.setLineSpacing(dp(2), 1f);
+        guide.setPadding(0, 0, 0, dp(6));
+        box.addView(guide);
         EditText keyEt = new EditText(this);
         keyEt.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         String saved = prefs.getString("key", "");
