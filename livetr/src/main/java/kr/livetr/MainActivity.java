@@ -36,7 +36,25 @@ import com.google.mlkit.nl.translate.Translation;
 import com.google.mlkit.nl.translate.Translator;
 import com.google.mlkit.nl.translate.TranslatorOptions;
 
+import android.app.AlertDialog;
+import android.content.SharedPreferences;
+import android.text.InputType;
+import android.widget.EditText;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * 블루투스 이어폰 마이크로 들어오는 말(예: 회의 헤드셋 소리)을
@@ -66,7 +84,7 @@ public class MainActivity extends Activity {
 
     private Spinner srcSpin, tgtSpin;
     private CheckBox btMicBox;
-    private Button startBtn;
+    private Button startBtn, settingsBtn;
     private TextView statusView, levelView, transcriptView, liveView;
     private ScrollView scroll;
 
@@ -77,6 +95,13 @@ public class MainActivity extends Activity {
     private int textSize = 22;
 
     private final SpannableStringBuilder transcript = new SpannableStringBuilder();
+
+    // Gemini 번역 설정
+    private SharedPreferences prefs;
+    private final ExecutorService net = Executors.newSingleThreadExecutor();
+    private final LinkedList<String[]> context = new LinkedList<>(); // 최근 {원문, 번역}
+    private volatile String lastGeminiError = "";
+    private long lastFailAt = 0;
     private String liveSrc = "";
     private String liveTr = "";
     private boolean partialBusy = false;
@@ -146,6 +171,13 @@ public class MainActivity extends Activity {
         btnRow.addView(clear, new LinearLayout.LayoutParams(0, -2, 1));
         root.addView(btnRow);
 
+        prefs = getSharedPreferences("settings", MODE_PRIVATE);
+        Button settings = new Button(this);
+        settings.setOnClickListener(v -> showSettings());
+        root.addView(settings);
+        settingsBtn = settings;
+        updateSettingsLabel();
+
         statusView = new TextView(this);
         statusView.setTextSize(14);
         root.addView(statusView);
@@ -193,6 +225,7 @@ public class MainActivity extends Activity {
             closeBtMic();
         }
 
+        context.clear();
         prepareTranslator();
         ui.postDelayed(this::startListening, 500); // 블루투스 통화 연결이 열릴 시간
     }
@@ -329,7 +362,8 @@ public class MainActivity extends Activity {
 
     private final RecognitionListener listener = new RecognitionListener() {
         public void onReadyForSpeech(Bundle p) {
-            if (modelReady) setStatus("듣는 중이에요");
+            if (modelReady && System.currentTimeMillis() - lastFailAt > 15000)
+                setStatus(geminiOn() ? "듣는 중이에요 (Gemini 번역)" : "듣는 중이에요 (폰 내장 번역)");
         }
         public void onBeginningOfSpeech() { }
         public void onRmsChanged(float db) {
@@ -412,20 +446,221 @@ public class MainActivity extends Activity {
 
     /** 끝난 문장 하나를 자막에 추가 (원문은 작게 회색, 번역은 크게) */
     private void commit(final String src) {
-        final int start = transcript.length();
         appendStyled(src + "\n", Color.GRAY, textSize - 6, false);
-        final int placeholderStart = transcript.length();
+        // 번역이 도착하면 바꿔 끼울 자리 (표시용 객체로 위치를 추적)
+        final Object marker = new Object();
+        int ph = transcript.length();
         appendStyled("…\n\n", Color.WHITE, textSize, true);
-        translate(src, out -> {
+        transcript.setSpan(marker, ph, transcript.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        translateFinal(src, (out, tag) -> {
             String t = out == null ? (modelReady ? "(번역 실패)" : "(번역 준비 중)") : out;
-            int ph = placeholderStart;
-            if (ph + 3 <= transcript.length()
-                    && transcript.subSequence(ph, ph + 3).toString().equals("…\n\n")) {
-                transcript.replace(ph, ph + 3, "");
-                SpannableStringBuilder piece = styled(t + "\n\n", Color.WHITE, textSize, true);
-                transcript.insert(ph, piece);
+            int a = transcript.getSpanStart(marker), b = transcript.getSpanEnd(marker);
+            if (a >= 0 && b > a) {
+                transcript.removeSpan(marker);
+                SpannableStringBuilder piece = styled(t + "\n", Color.WHITE, textSize, true);
+                if (!tag.isEmpty()) piece.append(styled(tag + "\n", Color.DKGRAY, textSize - 10, false));
+                piece.append("\n");
+                transcript.replace(a, b, piece);
             }
             render();
+        });
+    }
+
+    // ───────── Gemini 번역 ─────────
+
+    private interface Done2 { void on(String s, String tag); }
+
+    private boolean geminiOn() {
+        return prefs.getBoolean("gemini", false) && !prefs.getString("key", "").trim().isEmpty();
+    }
+
+    /** 끝난 문장 번역: Gemini가 켜져 있으면 Gemini, 실패하거나 꺼져 있으면 폰 내장 번역 */
+    private void translateFinal(String src, Done2 done) {
+        if (!geminiOn() || srcCode().equals(tgtCode())) {
+            translate(src, out -> done.on(out, ""));
+            return;
+        }
+        final String key = prefs.getString("key", "").trim();
+        final String model = prefs.getString("model", DEFAULT_MODEL).trim();
+        final String srcName = LANGS[srcSpin.getSelectedItemPosition()][0];
+        final String tgtName = LANGS[tgtSpin.getSelectedItemPosition()][0];
+        final ArrayList<String[]> ctx = new ArrayList<>(context);
+        net.execute(() -> {
+            String out = null;
+            try {
+                out = callGemini(key, model, srcName, tgtName, ctx, src);
+            } catch (Exception e) {
+                lastGeminiError = e.getMessage() == null ? e.toString() : e.getMessage();
+            }
+            final String result = out;
+            ui.post(() -> {
+                if (result != null) {
+                    context.add(new String[]{src, result});
+                    while (context.size() > 6) context.removeFirst();
+                    done.on(result, "");
+                } else {
+                    lastFailAt = System.currentTimeMillis();
+                    setStatus("Gemini 번역 실패: " + shorten(lastGeminiError) + " → 폰 내장 번역으로 대신했어요");
+                    translate(src, o -> done.on(o, "(내장 번역)"));
+                }
+            });
+        });
+    }
+
+    private static final String DEFAULT_MODEL = "gemini-flash-latest";
+
+    private String callGemini(String key, String model, String srcName, String tgtName,
+                              ArrayList<String[]> ctx, String text) throws Exception {
+        StringBuilder p = new StringBuilder();
+        p.append("당신은 회의 실시간 통역사입니다. 음성 인식으로 받아 적은 ").append(srcName)
+         .append(" 문장을 자연스러운 ").append(tgtName).append("로 번역하세요.\n")
+         .append("- 음성 인식 오류가 있을 수 있으니, 앞 문맥을 보고 명백한 오인식은 바로잡아 번역하세요.\n")
+         .append("- 설명, 따옴표, 원문 없이 '새 문장'의 번역만 출력하세요.\n\n");
+        if (!ctx.isEmpty()) {
+            p.append("[앞 문맥]\n");
+            for (String[] c : ctx) p.append(c[0]).append("\n→ ").append(c[1]).append("\n");
+            p.append("\n");
+        }
+        p.append("[새 문장]\n").append(text);
+
+        JSONObject body = new JSONObject();
+        JSONArray contents = new JSONArray();
+        JSONObject user = new JSONObject();
+        user.put("role", "user");
+        user.put("parts", new JSONArray().put(new JSONObject().put("text", p.toString())));
+        contents.put(user);
+        body.put("contents", contents);
+        body.put("generationConfig", new JSONObject().put("temperature", 0.2));
+
+        URL url = new URL("https://generativelanguage.googleapis.com/v1beta/models/"
+                + model + ":generateContent");
+        HttpURLConnection c = (HttpURLConnection) url.openConnection();
+        c.setConnectTimeout(8000);
+        c.setReadTimeout(20000);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+        c.setRequestProperty("x-goog-api-key", key);
+        try (OutputStream os = c.getOutputStream()) {
+            os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+        }
+        int code = c.getResponseCode();
+        InputStream is = code < 300 ? c.getInputStream() : c.getErrorStream();
+        String resp = readAll(is);
+        c.disconnect();
+        if (code >= 300) {
+            String msg = "HTTP " + code;
+            try { msg += " " + new JSONObject(resp).getJSONObject("error").getString("message"); } catch (Exception ignored) { }
+            throw new Exception(msg);
+        }
+        JSONObject j = new JSONObject(resp);
+        JSONArray parts = j.getJSONArray("candidates").getJSONObject(0)
+                .getJSONObject("content").getJSONArray("parts");
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < parts.length(); i++) {
+            JSONObject part = parts.getJSONObject(i);
+            if (part.optBoolean("thought", false)) continue;
+            out.append(part.optString("text", ""));
+        }
+        String r = out.toString().trim();
+        if (r.isEmpty()) throw new Exception("빈 응답");
+        return r;
+    }
+
+    private static String readAll(InputStream is) throws Exception {
+        if (is == null) return "";
+        java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+        byte[] b = new byte[4096];
+        int n;
+        while ((n = is.read(b)) > 0) bo.write(b, 0, n);
+        return bo.toString("UTF-8");
+    }
+
+    private static String shorten(String s) {
+        if (s == null) return "";
+        return s.length() > 120 ? s.substring(0, 120) + "…" : s;
+    }
+
+    private void updateSettingsLabel() {
+        settingsBtn.setText(geminiOn() ? "번역 엔진: Gemini (설정)" : "번역 엔진: 폰 내장 (설정 → Gemini로 바꾸기)");
+    }
+
+    private void showSettings() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(16);
+        box.setPadding(pad, pad, pad, 0);
+
+        RadioGroup rg = new RadioGroup(this);
+        RadioButton rLocal = new RadioButton(this);
+        rLocal.setText("폰 내장 번역 (무료, 인터넷 불필요)");
+        rLocal.setId(1);
+        RadioButton rGem = new RadioButton(this);
+        rGem.setText("Gemini 번역 (더 자연스러움, 인터넷 필요)");
+        rGem.setId(2);
+        rg.addView(rLocal);
+        rg.addView(rGem);
+        rg.check(prefs.getBoolean("gemini", false) ? 2 : 1);
+        box.addView(rg);
+
+        TextView kLabel = new TextView(this);
+        kLabel.setText("\nGemini API 키 (aistudio.google.com 에서 발급)");
+        box.addView(kLabel);
+        EditText keyEt = new EditText(this);
+        keyEt.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        keyEt.setHint("AIza… 로 시작하는 키 붙여넣기");
+        keyEt.setText(prefs.getString("key", ""));
+        box.addView(keyEt);
+
+        TextView mLabel = new TextView(this);
+        mLabel.setText("\n모델 이름 (보통은 그대로 두세요)");
+        box.addView(mLabel);
+        EditText modelEt = new EditText(this);
+        modelEt.setInputType(InputType.TYPE_CLASS_TEXT);
+        modelEt.setText(prefs.getString("model", DEFAULT_MODEL));
+        box.addView(modelEt);
+
+        TextView note = new TextView(this);
+        note.setText("\n키는 이 폰 안에만 저장돼요. 말하는 도중의 미리보기는 폰 내장 번역, 문장이 끝나면 Gemini 번역으로 바뀌어요.");
+        note.setTextSize(12);
+        box.addView(note);
+
+        ScrollView sv = new ScrollView(this);
+        sv.addView(box);
+
+        new AlertDialog.Builder(this)
+                .setTitle("번역 설정")
+                .setView(sv)
+                .setPositiveButton("저장", (d, w) -> {
+                    String m = modelEt.getText().toString().trim();
+                    prefs.edit()
+                            .putBoolean("gemini", rg.getCheckedRadioButtonId() == 2)
+                            .putString("key", keyEt.getText().toString().trim())
+                            .putString("model", m.isEmpty() ? DEFAULT_MODEL : m)
+                            .apply();
+                    updateSettingsLabel();
+                    if (rg.getCheckedRadioButtonId() == 2) testGemini();
+                })
+                .setNegativeButton("취소", null)
+                .show();
+    }
+
+    /** 저장 직후 짧은 문장으로 키가 동작하는지 확인 */
+    private void testGemini() {
+        if (!geminiOn()) { setStatus("Gemini를 쓰려면 API 키를 넣어 주세요"); return; }
+        setStatus("Gemini 연결 확인 중…");
+        final String key = prefs.getString("key", "").trim();
+        final String model = prefs.getString("model", DEFAULT_MODEL).trim();
+        net.execute(() -> {
+            String msg;
+            try {
+                String r = callGemini(key, model, "영어", "한국어", new ArrayList<>(), "Hello, nice to meet you.");
+                msg = "Gemini 연결 성공 ✅ (예: " + shorten(r) + ")";
+            } catch (Exception e) {
+                msg = "Gemini 연결 실패 ❌ " + shorten(e.getMessage()) + " – 키와 모델 이름을 확인해 주세요";
+            }
+            final String fm = msg;
+            ui.post(() -> setStatus(fm));
         });
     }
 
