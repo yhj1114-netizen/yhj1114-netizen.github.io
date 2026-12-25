@@ -84,7 +84,8 @@ public class MainActivity extends Activity {
 
     private Spinner srcSpin, tgtSpin;
     private CheckBox btMicBox;
-    private Button startBtn, settingsBtn;
+    private Button startBtn, settingsBtn, miniStart;
+    private LinearLayout controls, miniBar;
     private TextView statusView, levelView, transcriptView, liveView;
     private ScrollView scroll;
 
@@ -112,14 +113,21 @@ public class MainActivity extends Activity {
         super.onCreate(b);
         am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
 
+        prefs = getSharedPreferences("settings", MODE_PRIVATE);
+        if (OLD_DEFAULT.equals(prefs.getString("model", ""))) prefs.edit().putString("model", DEFAULT_MODEL).apply();
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(12);
-        root.setPadding(pad, pad, pad, pad);
+        root.setPadding(dp(8), dp(4), dp(8), dp(4));
 
-        // 언어 선택 줄
+        // ── 위쪽 메뉴 (접을 수 있음) ──
+        controls = new LinearLayout(this);
+        controls.setOrientation(LinearLayout.VERTICAL);
+
+        // 1줄: 언어 선택 + 설정
         LinearLayout langRow = new LinearLayout(this);
         langRow.setOrientation(LinearLayout.HORIZONTAL);
+        langRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
         String[] names = new String[LANGS.length];
         for (int i = 0; i < LANGS.length; i++) names[i] = LANGS[i][0];
         srcSpin = new Spinner(this);
@@ -129,12 +137,14 @@ public class MainActivity extends Activity {
         tgtSpin.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, names));
         tgtSpin.setSelection(1);
         TextView arrow = new TextView(this);
-        arrow.setText("  →  ");
-        arrow.setTextSize(18);
-        langRow.addView(srcSpin, new LinearLayout.LayoutParams(0, -2, 1));
+        arrow.setText("→");
+        arrow.setTextSize(16);
+        settingsBtn = smallButton("⚙", v -> showSettings());
+        langRow.addView(srcSpin, new LinearLayout.LayoutParams(0, dp(40), 1));
         langRow.addView(arrow);
-        langRow.addView(tgtSpin, new LinearLayout.LayoutParams(0, -2, 1));
-        root.addView(langRow);
+        langRow.addView(tgtSpin, new LinearLayout.LayoutParams(0, dp(40), 1));
+        langRow.addView(settingsBtn, new LinearLayout.LayoutParams(-2, dp(40)));
+        controls.addView(langRow);
 
         AdapterView.OnItemSelectedListener langChanged = new AdapterView.OnItemSelectedListener() {
             public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
@@ -145,50 +155,66 @@ public class MainActivity extends Activity {
         srcSpin.setOnItemSelectedListener(langChanged);
         tgtSpin.setOnItemSelectedListener(langChanged);
 
+        // 블루투스 마이크 선택은 설정 창으로 옮김 (화면에는 안 보임)
         btMicBox = new CheckBox(this);
-        btMicBox.setText("블루투스 이어폰 마이크로 듣기 (끄면 폰 마이크)");
-        btMicBox.setChecked(true);
-        root.addView(btMicBox);
+        btMicBox.setChecked(prefs.getBoolean("btmic", true));
 
+        // 2줄: 시작 + 작은 버튼들
         LinearLayout btnRow = new LinearLayout(this);
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
-        startBtn = new Button(this);
-        startBtn.setText("시작");
-        startBtn.setTextSize(20);
-        startBtn.setOnClickListener(v -> { if (listening) stopAll(); else startAll(); });
-        Button smaller = new Button(this);
-        smaller.setText("글자 −");
-        smaller.setOnClickListener(v -> { textSize = Math.max(14, textSize - 2); render(); });
-        Button bigger = new Button(this);
-        bigger.setText("글자 +");
-        bigger.setOnClickListener(v -> { textSize = Math.min(40, textSize + 2); render(); });
-        Button clear = new Button(this);
-        clear.setText("지우기");
-        clear.setOnClickListener(v -> { transcript.clear(); render(); });
-        btnRow.addView(startBtn, new LinearLayout.LayoutParams(0, -2, 2));
-        btnRow.addView(smaller, new LinearLayout.LayoutParams(0, -2, 1));
-        btnRow.addView(bigger, new LinearLayout.LayoutParams(0, -2, 1));
-        btnRow.addView(clear, new LinearLayout.LayoutParams(0, -2, 1));
-        root.addView(btnRow);
+        startBtn = smallButton("▶ 시작", v -> { if (listening) stopAll(); else startAll(); });
+        startBtn.setTextSize(16);
+        btnRow.addView(startBtn, new LinearLayout.LayoutParams(0, dp(40), 2));
+        btnRow.addView(smallButton("가−", v -> { textSize = Math.max(14, textSize - 2); saveSize(); render(); }),
+                new LinearLayout.LayoutParams(0, dp(40), 1));
+        btnRow.addView(smallButton("가+", v -> { textSize = Math.min(48, textSize + 2); saveSize(); render(); }),
+                new LinearLayout.LayoutParams(0, dp(40), 1));
+        btnRow.addView(smallButton("지우기", v -> { transcript.clear(); render(); }),
+                new LinearLayout.LayoutParams(0, dp(40), 1));
+        btnRow.addView(smallButton("넓게", v -> setControlsVisible(false)),
+                new LinearLayout.LayoutParams(0, dp(40), 1));
+        controls.addView(btnRow);
 
-        prefs = getSharedPreferences("settings", MODE_PRIVATE);
-        if (OLD_DEFAULT.equals(prefs.getString("model", ""))) prefs.edit().putString("model", DEFAULT_MODEL).apply();
-        Button settings = new Button(this);
-        settings.setOnClickListener(v -> showSettings());
-        root.addView(settings);
-        settingsBtn = settings;
-        updateSettingsLabel();
-
+        // 3줄: 상태 (한 줄) + 입력 막대
+        LinearLayout statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
         statusView = new TextView(this);
-        statusView.setTextSize(14);
-        root.addView(statusView);
+        statusView.setTextSize(12);
+        statusView.setSingleLine(true);
+        statusView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        statusView.setOnClickListener(v -> {   // 눌러서 전체 문구 보기
+            boolean one = statusView.getMaxLines() == 1;
+            statusView.setSingleLine(!one);
+            statusView.setMaxLines(one ? 6 : 1);
+        });
         levelView = new TextView(this);
-        levelView.setTextSize(12);
-        root.addView(levelView);
+        levelView.setTextSize(10);
+        levelView.setSingleLine(true);
+        statusRow.addView(statusView, new LinearLayout.LayoutParams(0, -2, 1));
+        statusRow.addView(levelView, new LinearLayout.LayoutParams(dp(90), -2));
+        controls.addView(statusRow);
+        root.addView(controls);
 
+        // 메뉴를 접었을 때 보이는 아주 얇은 줄
+        miniBar = new LinearLayout(this);
+        miniBar.setOrientation(LinearLayout.HORIZONTAL);
+        miniStart = smallButton("■ 멈춤", v -> { if (listening) stopAll(); else startAll(); });
+        miniStart.setTextSize(12);
+        Button showMenu = smallButton("메뉴 ▾", v -> setControlsVisible(true));
+        showMenu.setTextSize(12);
+        miniBar.addView(miniStart, new LinearLayout.LayoutParams(0, dp(30), 1));
+        miniBar.addView(showMenu, new LinearLayout.LayoutParams(0, dp(30), 1));
+        miniBar.setVisibility(View.GONE);
+        root.addView(miniBar);
+
+        updateSettingsLabel();
+        textSize = prefs.getInt("size", textSize);
+
+        // ── 번역 화면 (남은 공간 전부) ──
         scroll = new ScrollView(this);
         LinearLayout inner = new LinearLayout(this);
         inner.setOrientation(LinearLayout.VERTICAL);
+        inner.setPadding(dp(4), dp(6), dp(4), dp(20));
         transcriptView = new TextView(this);
         transcriptView.setTextIsSelectable(true);
         liveView = new TextView(this);
@@ -217,7 +243,7 @@ public class MainActivity extends Activity {
             return;
         }
         listening = true;
-        startBtn.setText("멈춤");
+        refreshStartLabels();
 
         if (btMicBox.isChecked()) {
             boolean ok = openBtMic();
@@ -233,7 +259,7 @@ public class MainActivity extends Activity {
 
     private void stopAll() {
         listening = false;
-        startBtn.setText("시작");
+        refreshStartLabels();
         ui.removeCallbacksAndMessages(null);
         if (recognizer != null) {
             try { recognizer.cancel(); recognizer.destroy(); } catch (Exception ignored) { }
@@ -614,7 +640,7 @@ public class MainActivity extends Activity {
     }
 
     private void updateSettingsLabel() {
-        settingsBtn.setText(geminiOn() ? "번역 엔진: Gemini (설정)" : "번역 엔진: 폰 내장 (설정 → Gemini로 바꾸기)");
+        settingsBtn.setText(geminiOn() ? "⚙ Gemini" : "⚙ 내장");
     }
 
     private void showSettings() {
@@ -634,6 +660,11 @@ public class MainActivity extends Activity {
         rg.addView(rGem);
         rg.check(prefs.getBoolean("gemini", false) ? 2 : 1);
         box.addView(rg);
+
+        CheckBox btBox = new CheckBox(this);
+        btBox.setText("블루투스 이어폰 마이크로 듣기 (끄면 폰 마이크)");
+        btBox.setChecked(prefs.getBoolean("btmic", true));
+        box.addView(btBox);
 
         TextView kLabel = new TextView(this);
         kLabel.setText("\nGemini API 키 (aistudio.google.com 에서 발급)");
@@ -669,7 +700,9 @@ public class MainActivity extends Activity {
                             .putBoolean("gemini", rg.getCheckedRadioButtonId() == 2)
                             .putString("key", keyEt.getText().toString().trim())
                             .putString("model", m.isEmpty() ? DEFAULT_MODEL : m)
+                            .putBoolean("btmic", btBox.isChecked())
                             .apply();
+                    btMicBox.setChecked(btBox.isChecked());
                     updateSettingsLabel();
                     if (rg.getCheckedRadioButtonId() == 2) testGemini();
                 })
@@ -724,6 +757,35 @@ public class MainActivity extends Activity {
         }
         liveView.setText(live);
         scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+    }
+
+    private Button smallButton(String text, View.OnClickListener l) {
+        Button btn = new Button(this);
+        btn.setText(text);
+        btn.setTextSize(13);
+        btn.setAllCaps(false);
+        btn.setMinHeight(0);
+        btn.setMinimumHeight(0);
+        btn.setMinWidth(0);
+        btn.setMinimumWidth(0);
+        btn.setPadding(dp(6), 0, dp(6), 0);
+        btn.setOnClickListener(l);
+        return btn;
+    }
+
+    private void setControlsVisible(boolean show) {
+        controls.setVisibility(show ? View.VISIBLE : View.GONE);
+        miniBar.setVisibility(show ? View.GONE : View.VISIBLE);
+        refreshStartLabels();
+    }
+
+    private void refreshStartLabels() {
+        startBtn.setText(listening ? "■ 멈춤" : "▶ 시작");
+        if (miniStart != null) miniStart.setText(listening ? "■ 멈춤" : "▶ 시작");
+    }
+
+    private void saveSize() {
+        prefs.edit().putInt("size", textSize).apply();
     }
 
     private void setStatus(String s) {
