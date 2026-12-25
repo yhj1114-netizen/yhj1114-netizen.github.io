@@ -26,6 +26,8 @@ jobs:
           gradle-version: '8.7'
       - name: Build debug APK
         run: gradle assembleDebug
+      - name: Show where the debug key is
+        run: find / -name "debug.keystore" 2>/dev/null || true
       - name: Rename APK
         run: |
           cp app/build/outputs/apk/debug/app-debug.apk MicRelay.apk
