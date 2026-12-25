@@ -488,7 +488,7 @@ public class MainActivity extends Activity {
         net.execute(() -> {
             String out = null;
             try {
-                out = callGemini(key, model, srcName, tgtName, ctx, src);
+                out = callGeminiRetry(key, model, srcName, tgtName, ctx, src);
             } catch (Exception e) {
                 lastGeminiError = e.getMessage() == null ? e.toString() : e.getMessage();
             }
@@ -508,6 +508,34 @@ public class MainActivity extends Activity {
     }
 
     private static final String DEFAULT_MODEL = "gemini-flash-latest";
+
+    private static final String[] BACKUP_MODELS = {"gemini-flash-lite-latest", "gemini-2.5-flash"};
+
+    /** 서버가 붐비면(503/429/500) 잠깐 뒤 다시, 그래도 안 되면 예비 모델로 시도 */
+    private String callGeminiRetry(String key, String model, String srcName, String tgtName,
+                                   ArrayList<String[]> ctx, String text) throws Exception {
+        ArrayList<String> models = new ArrayList<>();
+        models.add(model);
+        for (String m : BACKUP_MODELS) if (!models.contains(m)) models.add(m);
+        Exception last = null;
+        for (int i = 0; i < models.size(); i++) {
+            try {
+                return callGemini(key, models.get(i), srcName, tgtName, ctx, text);
+            } catch (Exception e) {
+                last = e;
+                String msg = String.valueOf(e.getMessage());
+                boolean busy = msg.startsWith("HTTP 503") || msg.startsWith("HTTP 429")
+                        || msg.startsWith("HTTP 500") || msg.startsWith("HTTP 404");
+                if (!busy) throw e;          // 키 오류 등은 바로 알림
+                if (i == 0) {                // 첫 모델은 한 번 더 기다렸다 시도
+                    Thread.sleep(700);
+                    try { return callGemini(key, models.get(i), srcName, tgtName, ctx, text); }
+                    catch (Exception e2) { last = e2; }
+                }
+            }
+        }
+        throw last;
+    }
 
     private String callGemini(String key, String model, String srcName, String tgtName,
                               ArrayList<String[]> ctx, String text) throws Exception {
@@ -608,7 +636,7 @@ public class MainActivity extends Activity {
         box.addView(kLabel);
         EditText keyEt = new EditText(this);
         keyEt.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        keyEt.setHint("AIza… 로 시작하는 키 붙여넣기");
+        keyEt.setHint("AI Studio에서 복사한 키 붙여넣기 (AQ.… 또는 AIza…)");
         keyEt.setText(prefs.getString("key", ""));
         box.addView(keyEt);
 
@@ -654,10 +682,14 @@ public class MainActivity extends Activity {
         net.execute(() -> {
             String msg;
             try {
-                String r = callGemini(key, model, "영어", "한국어", new ArrayList<>(), "Hello, nice to meet you.");
+                String r = callGeminiRetry(key, model, "영어", "한국어", new ArrayList<>(), "Hello, nice to meet you.");
                 msg = "Gemini 연결 성공 ✅ (예: " + shorten(r) + ")";
             } catch (Exception e) {
-                msg = "Gemini 연결 실패 ❌ " + shorten(e.getMessage()) + " – 키와 모델 이름을 확인해 주세요";
+                String em = String.valueOf(e.getMessage());
+                if (em.startsWith("HTTP 503") || em.startsWith("HTTP 429") || em.startsWith("HTTP 500"))
+                    msg = "Gemini 서버가 지금 붐벼요 (키는 정상). 잠시 뒤 설정에서 다시 저장해 보세요. " + shorten(em);
+                else
+                    msg = "Gemini 연결 실패 ❌ " + shorten(em) + " – 키와 모델 이름을 확인해 주세요";
             }
             final String fm = msg;
             ui.post(() -> setStatus(fm));
