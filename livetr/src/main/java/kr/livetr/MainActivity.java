@@ -730,8 +730,24 @@ public class MainActivity extends Activity {
         box.setPadding(pad, pad, pad, 0);
 
         TextView kLabel = new TextView(this);
-        kLabel.setText("Gemini API 키 (aistudio.google.com/app/apikey)");
+        kLabel.setText("Gemini API 키");
         box.addView(kLabel);
+        TextView keyLink = new TextView(this);
+        android.text.SpannableString ls = new android.text.SpannableString("🔗 키 만들기·확인하러 가기 (Google AI Studio)");
+        ls.setSpan(new android.text.style.UnderlineSpan(), 0, ls.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        keyLink.setText(ls);
+        keyLink.setTextColor(Color.rgb(120, 180, 255));
+        keyLink.setTextSize(15);
+        keyLink.setPadding(0, dp(6), 0, dp(6));
+        keyLink.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW,
+                        android.net.Uri.parse("https://aistudio.google.com/app/apikey")));
+            } catch (Exception e) {
+                setStatus("브라우저를 열지 못했어요: aistudio.google.com/app/apikey");
+            }
+        });
+        box.addView(keyLink);
         EditText keyEt = new EditText(this);
         keyEt.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         String saved = prefs.getString("key", "");
