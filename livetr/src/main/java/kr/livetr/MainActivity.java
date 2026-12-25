@@ -106,6 +106,11 @@ public class MainActivity extends Activity {
     private final LinkedList<String[]> context = new LinkedList<>(); // 최근 {원문, 번역}
     private volatile String lastGeminiError = "";
     private long lastFailAt = 0;
+
+    // Gemini 듣기 모드 (Gemini가 소리를 직접 듣고 받아 적기 + 번역)
+    private volatile boolean audioRunning = false;
+    private Thread audioThread;
+    private long lastLevelUi = 0;
     private String liveSrc = "";
     // 잠깐 끊긴 말을 한 문단으로 모아 두는 곳
     private String pending = "";     // 인식이 끝난 조각들
@@ -267,7 +272,11 @@ public class MainActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 10);
             return;
         }
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+        boolean audioMode = audioModeOn();
+        if (prefs.getBoolean("audioMode", false) && !audioMode) {
+            setStatus("Gemini 듣기 모드는 API 키가 필요해요. 폰 음성 인식으로 시작할게요.");
+        }
+        if (!audioMode && !SpeechRecognizer.isRecognitionAvailable(this)) {
             setStatus("이 폰에서 음성 인식을 쓸 수 없어요. 'Google' 앱과 '음성 인식 및 합성' 설정을 확인해 주세요.");
             return;
         }
@@ -282,6 +291,10 @@ public class MainActivity extends Activity {
         }
 
         context.clear();
+        if (audioMode) {
+            ui.postDelayed(this::startAudio, 600); // 블루투스 통화 연결이 열릴 시간
+            return;
+        }
         prepareTranslator();
         ui.postDelayed(this::startListening, 500); // 블루투스 통화 연결이 열릴 시간
     }
@@ -294,6 +307,7 @@ public class MainActivity extends Activity {
             try { recognizer.cancel(); recognizer.destroy(); } catch (Exception ignored) { }
             recognizer = null;
         }
+        stopAudio();
         closeBtMic();
         String rest = join(pending, partial);
         if (!rest.isEmpty()) commit(rest);
@@ -486,6 +500,294 @@ public class MainActivity extends Activity {
 
         public void onEvent(int type, Bundle p) { }
     };
+
+    // ───────── Gemini 듣기 모드 ─────────
+
+    private boolean audioModeOn() {
+        return prefs.getBoolean("audioMode", false) && !prefs.getString("key", "").trim().isEmpty();
+    }
+
+    private void startAudio() {
+        if (!listening) return;
+        audioRunning = true;
+        audioThread = new Thread(this::recordLoop, "gemini-audio");
+        audioThread.start();
+        setStatus("듣는 중이에요 (Gemini 듣기 – 말이 끊기면 몇 초 뒤 자막이 나와요)");
+    }
+
+    private void stopAudio() {
+        audioRunning = false;
+        audioThread = null;
+    }
+
+    private static final int SR = 16000;
+
+    /** 이어폰 마이크 소리를 받아, 말소리 덩어리(쉬는 곳에서 끊음)마다 Gemini로 보낸다 */
+    private void recordLoop() {
+        boolean bt = btMicBox.isChecked();
+        int min = android.media.AudioRecord.getMinBufferSize(SR,
+                android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT);
+        android.media.AudioRecord rec;
+        try {
+            rec = new android.media.AudioRecord(
+                    bt ? android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                       : android.media.MediaRecorder.AudioSource.MIC,
+                    SR, android.media.AudioFormat.CHANNEL_IN_MONO,
+                    android.media.AudioFormat.ENCODING_PCM_16BIT, Math.max(min, SR) * 2);
+            if (bt) {
+                for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
+                    int t = d.getType();
+                    if (t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                            || (Build.VERSION.SDK_INT >= 31 && t == AudioDeviceInfo.TYPE_BLE_HEADSET)) {
+                        rec.setPreferredDevice(d);
+                        break;
+                    }
+                }
+            }
+            rec.startRecording();
+        } catch (Exception e) {
+            ui.post(() -> setStatus("마이크를 열지 못했어요: " + shorten(e.getMessage())));
+            return;
+        }
+
+        final int frame = SR * 30 / 1000;              // 30ms
+        short[] buf = new short[frame];
+        java.io.ByteArrayOutputStream seg = new java.io.ByteArrayOutputStream();
+        java.util.ArrayDeque<byte[]> preroll = new java.util.ArrayDeque<>();
+        float floor = 200f;
+        boolean inSpeech = false;
+        int silenceMs = 0, speechMs = 0, segMs = 0;
+        int gap = Math.max(700, gapMs() / 2);           // 이만큼 조용하면 한 덩어리 끝
+        final int maxSeg = 20000;                        // 최대 20초마다 끊어서 보냄
+        long lastLive = 0;
+
+        while (audioRunning) {
+            int got = 0;
+            while (got < frame && audioRunning) {
+                int r = rec.read(buf, got, frame - got);
+                if (r <= 0) break;
+                got += r;
+            }
+            if (got < frame) continue;
+            double sum = 0;
+            for (short v : buf) sum += (double) v * v;
+            float rms = (float) Math.sqrt(sum / frame);
+            float thr = Math.max(floor * 2.5f, 250f);
+            boolean voiced = rms > thr;
+            if (!voiced) floor = floor * 0.97f + rms * 0.03f;   // 주변 소음 크기를 천천히 따라감
+
+            byte[] bytes = toBytes(buf);
+            long now = System.currentTimeMillis();
+            if (now - lastLevelUi > 150) {
+                lastLevelUi = now;
+                final int k = Math.max(0, Math.min(20, (int) (rms / 150)));
+                ui.post(() -> {
+                    StringBuilder sb = new StringBuilder("입력 ");
+                    for (int j = 0; j < k; j++) sb.append('▮');
+                    levelView.setText(sb);
+                });
+            }
+
+            if (!inSpeech) {
+                preroll.addLast(bytes);
+                if (preroll.size() > 10) preroll.removeFirst();      // 앞부분 0.3초 보존
+                if (voiced) {
+                    inSpeech = true;
+                    seg.reset();
+                    for (byte[] p : preroll) seg.write(p, 0, p.length);
+                    segMs = preroll.size() * 30;
+                    preroll.clear();
+                    silenceMs = 0;
+                    speechMs = 30;
+                }
+            } else {
+                seg.write(bytes, 0, bytes.length);
+                segMs += 30;
+                if (voiced) { speechMs += 30; silenceMs = 0; } else silenceMs += 30;
+                if (now - lastLive > 500) {
+                    lastLive = now;
+                    final int sec = segMs / 1000;
+                    ui.post(() -> { liveSrc = "🎙 듣는 중… " + sec + "초"; liveTr = ""; render(); });
+                }
+                if (silenceMs >= gap || segMs >= maxSeg) {
+                    if (speechMs >= 400) emitSegment(seg.toByteArray());
+                    seg.reset();
+                    inSpeech = segMs >= maxSeg && voiced;    // 길어서 끊은 경우 계속 이어 듣기
+                    segMs = 0; speechMs = inSpeech ? 30 : 0; silenceMs = 0;
+                    if (!inSpeech) ui.post(() -> { liveSrc = ""; render(); });
+                }
+            }
+        }
+        if (inSpeech && speechMs >= 400) emitSegment(seg.toByteArray());
+        try { rec.stop(); } catch (Exception ignored) { }
+        rec.release();
+        ui.post(() -> { liveSrc = ""; render(); });
+    }
+
+    private static byte[] toBytes(short[] s) {
+        byte[] b = new byte[s.length * 2];
+        for (int i = 0; i < s.length; i++) {
+            b[2 * i] = (byte) (s[i] & 0xff);
+            b[2 * i + 1] = (byte) ((s[i] >> 8) & 0xff);
+        }
+        return b;
+    }
+
+    private static byte[] wav(byte[] pcm) {
+        java.nio.ByteBuffer h = java.nio.ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        h.put("RIFF".getBytes()).putInt(36 + pcm.length).put("WAVE".getBytes())
+         .put("fmt ".getBytes()).putInt(16).putShort((short) 1).putShort((short) 1)
+         .putInt(SR).putInt(SR * 2).putShort((short) 2).putShort((short) 16)
+         .put("data".getBytes()).putInt(pcm.length);
+        byte[] out = new byte[44 + pcm.length];
+        System.arraycopy(h.array(), 0, out, 0, 44);
+        System.arraycopy(pcm, 0, out, 44, pcm.length);
+        return out;
+    }
+
+    private void emitSegment(byte[] pcm) {
+        ui.post(() -> commitAudio(pcm));
+    }
+
+    /** 소리 덩어리 하나를 자막 자리로 만들고, Gemini 결과(원문+번역)로 바꿔 끼운다 */
+    private void commitAudio(byte[] pcm) {
+        final Object marker = new Object();
+        int ph = transcript.length();
+        appendStyled("🎙 받아 적는 중…\n\n", Color.GRAY, textSize - 6, false);
+        transcript.setSpan(marker, ph, transcript.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        render();
+
+        final String key = prefs.getString("key", "").trim();
+        final String model = prefs.getString("model", DEFAULT_MODEL).trim();
+        final String srcName = LANGS[srcSpin.getSelectedItemPosition()][0];
+        final String tgtName = LANGS[tgtSpin.getSelectedItemPosition()][0];
+        final ArrayList<String[]> ctx = new ArrayList<>(context);
+        final String b64 = android.util.Base64.encodeToString(wav(pcm), android.util.Base64.NO_WRAP);
+
+        net.execute(() -> {
+            String[] r = null;
+            String err = null;
+            try {
+                r = withFallback(model, m -> callGeminiAudio(key, m, srcName, tgtName, ctx, b64));
+            } catch (Exception e) {
+                err = e.getMessage();
+            }
+            final String[] fr = r;
+            final String fe = err;
+            ui.post(() -> {
+                int a = transcript.getSpanStart(marker), b = transcript.getSpanEnd(marker);
+                if (a < 0 || b <= a) { render(); return; }
+                transcript.removeSpan(marker);
+                SpannableStringBuilder piece = new SpannableStringBuilder();
+                if (fr == null) {
+                    lastFailAt = System.currentTimeMillis();
+                    setStatus("Gemini 받아 적기 실패: " + shorten(fe));
+                    piece.append(styled("(이 부분은 받아 적지 못했어요)\n\n", Color.DKGRAY, textSize - 6, false));
+                } else if (fr[0].isEmpty() && fr[1].isEmpty()) {
+                    // 말소리가 아니었음 – 자리만 지움
+                } else {
+                    piece.append(styled(fr[0] + "\n", Color.GRAY, textSize - 6, false));
+                    piece.append(styled(fr[1] + "\n\n", Color.WHITE, textSize, true));
+                    context.add(new String[]{fr[0], fr[1]});
+                    while (context.size() > 6) context.removeFirst();
+                }
+                transcript.replace(a, b, piece);
+                render();
+            });
+        });
+    }
+
+    private interface ModelCall<T> { T run(String model) throws Exception; }
+
+    /** 붐비거나 시간 초과면 같은 모델 한 번 더, 그다음 예비 모델로 */
+    private <T> T withFallback(String model, ModelCall<T> call) throws Exception {
+        ArrayList<String> models = new ArrayList<>();
+        models.add(model);
+        for (String m : BACKUP_MODELS) if (!models.contains(m)) models.add(m);
+        Exception last = null;
+        for (int i = 0; i < models.size(); i++) {
+            for (int attempt = 0; attempt < (i == 0 ? 2 : 1); attempt++) {
+                try {
+                    return call.run(models.get(i));
+                } catch (Exception e) {
+                    last = e;
+                    String msg = String.valueOf(e.getMessage());
+                    boolean busy = msg.startsWith("HTTP 503") || msg.startsWith("HTTP 429")
+                            || msg.startsWith("HTTP 500") || msg.startsWith("HTTP 404")
+                            || e instanceof java.net.SocketTimeoutException
+                            || msg.toLowerCase().contains("timeout");
+                    if (!busy) throw e;
+                    Thread.sleep(600);
+                }
+            }
+        }
+        throw last;
+    }
+
+    private String[] callGeminiAudio(String key, String model, String srcName, String tgtName,
+                                     ArrayList<String[]> ctx, String wavB64) throws Exception {
+        StringBuilder p = new StringBuilder();
+        p.append("이 오디오는 회의에서 ").append(srcName).append("로 말하는 소리입니다. ")
+         .append("헤드셋 소리를 이어폰 마이크로 다시 녹음해서 음질이 낮고 웅웅거릴 수 있습니다.\n")
+         .append("1) 들리는 말을 ").append(srcName).append(" 원문 그대로 정확하게 받아 적으세요. ")
+         .append("앞 문맥과 회의 흐름을 참고해 잘 안 들리는 단어를 가장 그럴듯하게 판단하세요.\n")
+         .append("2) 그 내용을 자연스러운 ").append(tgtName).append("로 번역하세요.\n")
+         .append("말소리가 없거나 전혀 알아들을 수 없으면 둘 다 빈 문자열로 두세요.\n")
+         .append("반드시 JSON 한 개만 출력: {\"source\": \"원문\", \"translation\": \"번역\"}\n");
+        if (!ctx.isEmpty()) {
+            p.append("\n[앞 문맥]\n");
+            for (String[] c : ctx) p.append(c[0]).append("\n→ ").append(c[1]).append("\n");
+        }
+        JSONArray parts = new JSONArray()
+                .put(new JSONObject().put("text", p.toString()))
+                .put(new JSONObject().put("inline_data",
+                        new JSONObject().put("mime_type", "audio/wav").put("data", wavB64)));
+        JSONObject body = new JSONObject();
+        body.put("contents", new JSONArray().put(new JSONObject().put("role", "user").put("parts", parts)));
+        body.put("generationConfig", new JSONObject()
+                .put("temperature", 0.2)
+                .put("responseMimeType", "application/json"));
+
+        String text = postGenerate(key, model, body, 30000);
+        text = text.trim();
+        if (text.startsWith("```")) {
+            text = text.replaceAll("^```[a-zA-Z]*\\s*", "").replaceAll("```\\s*$", "").trim();
+        }
+        JSONObject j = new JSONObject(text);
+        return new String[]{j.optString("source", "").trim(), j.optString("translation", "").trim()};
+    }
+
+    private String postGenerate(String key, String model, JSONObject body, int readTimeout) throws Exception {
+        URL url = new URL("https://generativelanguage.googleapis.com/v1beta/models/"
+                + model + ":generateContent");
+        HttpURLConnection c = (HttpURLConnection) url.openConnection();
+        c.setConnectTimeout(8000);
+        c.setReadTimeout(readTimeout);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+        c.setRequestProperty("x-goog-api-key", key);
+        try (OutputStream os = c.getOutputStream()) {
+            os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+        }
+        int code = c.getResponseCode();
+        String resp = readAll(code < 300 ? c.getInputStream() : c.getErrorStream());
+        c.disconnect();
+        if (code >= 300) {
+            String msg = "HTTP " + code;
+            try { msg += " " + new JSONObject(resp).getJSONObject("error").getString("message"); } catch (Exception ignored) { }
+            throw new Exception(msg);
+        }
+        JSONArray parts = new JSONObject(resp).getJSONArray("candidates").getJSONObject(0)
+                .getJSONObject("content").getJSONArray("parts");
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < parts.length(); i++) {
+            JSONObject part = parts.getJSONObject(i);
+            if (part.optBoolean("thought", false)) continue;
+            out.append(part.optString("text", ""));
+        }
+        return out.toString();
+    }
 
     // ───────── 끊긴 말 이어 붙이기 ─────────
 
@@ -765,7 +1067,7 @@ public class MainActivity extends Activity {
     }
 
     private void updateSettingsLabel() {
-        settingsBtn.setText(geminiOn() ? "⚙ Gemini" : "⚙ 내장");
+        settingsBtn.setText(audioModeOn() ? "⚙ Gemini 듣기" : geminiOn() ? "⚙ Gemini" : "⚙ 내장");
     }
 
     private void showSettings() {
@@ -785,6 +1087,21 @@ public class MainActivity extends Activity {
         rg.addView(rGem);
         rg.check(prefs.getBoolean("gemini", false) ? 2 : 1);
         box.addView(rg);
+
+        TextView aLabel = new TextView(this);
+        aLabel.setText("\n받아 적기 방식");
+        box.addView(aLabel);
+        RadioGroup aRg = new RadioGroup(this);
+        RadioButton aPhone = new RadioButton(this);
+        aPhone.setText("폰 음성 인식 – 빠름, 가끔 잘못 받아 적음");
+        aPhone.setId(301);
+        RadioButton aGem = new RadioButton(this);
+        aGem.setText("Gemini가 직접 듣기 – 더 정확, 몇 초 늦게 나옴 (Gemini 키 필요)");
+        aGem.setId(302);
+        aRg.addView(aPhone);
+        aRg.addView(aGem);
+        aRg.check(prefs.getBoolean("audioMode", false) ? 302 : 301);
+        box.addView(aRg);
 
         CheckBox btBox = new CheckBox(this);
         btBox.setText("블루투스 이어폰 마이크로 듣기 (끄면 폰 마이크)");
@@ -902,6 +1219,7 @@ public class MainActivity extends Activity {
                                     ? prefs.getString("key", "") : keyEt.getText().toString().trim())
                             .putString("model", m.isEmpty() ? DEFAULT_MODEL : m)
                             .putBoolean("btmic", btBox.isChecked())
+                            .putBoolean("audioMode", aRg.getCheckedRadioButtonId() == 302)
                             .putInt("gap", gapRg.getCheckedRadioButtonId() >= 100
                                     ? gaps[gapRg.getCheckedRadioButtonId() - 100] : 2500)
                             .apply();
