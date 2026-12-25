@@ -172,6 +172,7 @@ public class MainActivity extends Activity {
         root.addView(btnRow);
 
         prefs = getSharedPreferences("settings", MODE_PRIVATE);
+        if (OLD_DEFAULT.equals(prefs.getString("model", ""))) prefs.edit().putString("model", DEFAULT_MODEL).apply();
         Button settings = new Button(this);
         settings.setOnClickListener(v -> showSettings());
         root.addView(settings);
@@ -507,9 +508,10 @@ public class MainActivity extends Activity {
         });
     }
 
-    private static final String DEFAULT_MODEL = "gemini-flash-latest";
+    private static final String DEFAULT_MODEL = "gemini-flash-lite-latest";
+    private static final String OLD_DEFAULT = "gemini-flash-latest";
 
-    private static final String[] BACKUP_MODELS = {"gemini-flash-lite-latest", "gemini-2.5-flash"};
+    private static final String[] BACKUP_MODELS = {"gemini-2.5-flash-lite", "gemini-flash-latest"};
 
     /** 서버가 붐비면(503/429/500) 잠깐 뒤 다시, 그래도 안 되면 예비 모델로 시도 */
     private String callGeminiRetry(String key, String model, String srcName, String tgtName,
@@ -525,7 +527,9 @@ public class MainActivity extends Activity {
                 last = e;
                 String msg = String.valueOf(e.getMessage());
                 boolean busy = msg.startsWith("HTTP 503") || msg.startsWith("HTTP 429")
-                        || msg.startsWith("HTTP 500") || msg.startsWith("HTTP 404");
+                        || msg.startsWith("HTTP 500") || msg.startsWith("HTTP 404")
+                        || e instanceof java.net.SocketTimeoutException
+                        || msg.toLowerCase().contains("timeout");
                 if (!busy) throw e;          // 키 오류 등은 바로 알림
                 if (i == 0) {                // 첫 모델은 한 번 더 기다렸다 시도
                     Thread.sleep(700);
@@ -564,7 +568,7 @@ public class MainActivity extends Activity {
                 + model + ":generateContent");
         HttpURLConnection c = (HttpURLConnection) url.openConnection();
         c.setConnectTimeout(8000);
-        c.setReadTimeout(20000);
+        c.setReadTimeout(10000);
         c.setRequestMethod("POST");
         c.setDoOutput(true);
         c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
@@ -686,7 +690,8 @@ public class MainActivity extends Activity {
                 msg = "Gemini 연결 성공 ✅ (예: " + shorten(r) + ")";
             } catch (Exception e) {
                 String em = String.valueOf(e.getMessage());
-                if (em.startsWith("HTTP 503") || em.startsWith("HTTP 429") || em.startsWith("HTTP 500"))
+                if (em.startsWith("HTTP 503") || em.startsWith("HTTP 429") || em.startsWith("HTTP 500")
+                        || em.toLowerCase().contains("timeout"))
                     msg = "Gemini 서버가 지금 붐벼요 (키는 정상). 잠시 뒤 설정에서 다시 저장해 보세요. " + shorten(em);
                 else
                     msg = "Gemini 연결 실패 ❌ " + shorten(em) + " – 키와 모델 이름을 확인해 주세요";
