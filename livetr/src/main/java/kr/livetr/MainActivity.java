@@ -93,6 +93,9 @@ public class MainActivity extends Activity {
     private ScrollView scroll;
     private int textSize = 22;
     private boolean follow = true, programmaticScroll = false;
+    private boolean touching = false;
+    private long lastTouch = 0;
+    private static final long RESUME_MS = 15000;   // 위로 올려 읽다가 15초 동안 손대지 않으면 다시 최신으로
 
     // 자막
     private final SpannableStringBuilder transcript = new SpannableStringBuilder();
@@ -231,10 +234,23 @@ public class MainActivity extends Activity {
         frame.addView(jumpBtn, jp);
         root.addView(frame, new LinearLayout.LayoutParams(-1, 0, 1));
 
+        // 손가락으로 직접 위로 올렸을 때만 따라가기를 멈춤 (자막이 정리되며 화면 높이가 바뀌는 건 무시)
+        scroll.setOnTouchListener((v, e) -> {
+            int a = e.getActionMasked();
+            if (a == android.view.MotionEvent.ACTION_DOWN || a == android.view.MotionEvent.ACTION_MOVE) {
+                touching = true;
+                lastTouch = System.currentTimeMillis();
+            } else if (a == android.view.MotionEvent.ACTION_UP || a == android.view.MotionEvent.ACTION_CANCEL) {
+                touching = false;
+                lastTouch = System.currentTimeMillis();
+            }
+            return false;
+        });
         scroll.setOnScrollChangeListener((v, x, y, ox, oy) -> {
             if (programmaticScroll) return;
+            boolean byUser = touching || System.currentTimeMillis() - lastTouch < 1500;  // 손가락 + 튕김
             if (isAtBottom()) { follow = true; jumpBtn.setVisibility(View.GONE); }
-            else if (y < oy) follow = false;
+            else if (byUser && y < oy) follow = false;
         });
 
         setContentView(root);
@@ -592,6 +608,11 @@ public class MainActivity extends Activity {
                     && System.currentTimeMillis() - lastText > 2500) {
                 closeParagraph();
                 render();
+            }
+            if (!follow && !touching && System.currentTimeMillis() - lastTouch > RESUME_MS) {
+                follow = true;
+                jumpBtn.setVisibility(View.GONE);
+                scrollToEnd();
             }
             ui.postDelayed(this, 500);
         }
