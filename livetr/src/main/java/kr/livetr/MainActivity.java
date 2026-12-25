@@ -312,8 +312,6 @@ public class MainActivity extends Activity {
         listening = true;
         everReady = false;
         hintsOff = false;
-        blockingNow = false;
-        blockedCount = 0;
         refreshStartLabels();
 
         if ("playback".equals(srcMode())) {
@@ -658,43 +656,8 @@ public class MainActivity extends Activity {
     // ───────── 자막 만들기 ─────────
 
     /** 원문/번역 글자가 조금씩 도착하면 '지금 문단'에 붙이고, 문장이 끝나면 위로 올림 */
-    /** 언어 코드를 비교하기 쉽게: en-US→en, cmn/zho→zh, jpn→ja, kor→ko, eng→en */
-    private static String normLang(String c) {
-        if (c == null) return "";
-        c = c.toLowerCase(java.util.Locale.ROOT);
-        int k = c.indexOf('-');
-        if (k < 0) k = c.indexOf('_');
-        if (k > 0) c = c.substring(0, k);
-        switch (c) {
-            case "cmn": case "zho": case "yue": case "chi": return "zh";
-            case "jpn": return "ja";
-            case "kor": return "ko";
-            case "eng": return "en";
-            default: return c;
-        }
-    }
-
-    private boolean blockingNow = false;
-    private int blockedCount = 0;
 
     private void onText(String src, String tr, String srcLang) {
-        // 입력 언어 외 차단: 고른 입력 언어와 다른 말이 감지되면, 같은 언어가 다시 들릴 때까지 원문·번역을 버림
-        String want = SRC_LANGS[srcSpin.getSelectedItemPosition()][1];
-        if (prefs.getBoolean("blockOther", false) && !want.isEmpty()) {
-            if (!src.isEmpty() && !srcLang.isEmpty()) {
-                boolean other = !normLang(srcLang).equals(want);
-                if (other && !blockingNow) {
-                    blockedCount++;
-                    curSrc.setLength(0);       // 다른 언어로 시작된 지금 문단은 버림
-                    curTr.setLength(0);
-                    setStatus(I18n.t("다른 언어를 감지해서 차단했어요: ") + srcLang + " (" + blockedCount + ")");
-                }
-                blockingNow = other;
-            }
-            if (blockingNow) { render(); return; }
-        } else {
-            blockingNow = false;
-        }
         curSrc.append(src);
         curTr.append(tr);
         lastText = System.currentTimeMillis();
@@ -983,15 +946,6 @@ public class MainActivity extends Activity {
         });
         box.addView(resetBtn);
 
-        // 입력 언어 외 차단
-        android.widget.CheckBox blockBox = new android.widget.CheckBox(this);
-        blockBox.setText(I18n.t("입력 언어가 아닌 말은 번역하지 않기"));
-        blockBox.setChecked(prefs.getBoolean("blockOther", false));
-        box.addView(blockBox);
-        TextView bHelp = new TextView(this);
-        bHelp.setTextSize(12);
-        bHelp.setText(I18n.t("맨 위에서 입력 언어를 고른 경우에만 동작해요 (자동 감지일 때는 꺼짐). 다른 언어가 들리면 그 부분의 원문과 번역을 화면에 보여주지 않아요."));
-        box.addView(bHelp);
 
         // 앱 언어
         TextView aLabel = new TextView(this);
@@ -1032,7 +986,6 @@ public class MainActivity extends Activity {
                     e.putString("srcMode", newSrc);
                     e.putFloat("gain", gain);
                     e.putInt("gate", gate);
-                    e.putBoolean("blockOther", blockBox.isChecked());
                     int newLang = Math.max(0, langRg.getCheckedRadioButtonId() - 500);
                     e.putInt("uiLang", newLang);
                     e.apply();
