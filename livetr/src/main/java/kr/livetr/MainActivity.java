@@ -111,6 +111,8 @@ public class MainActivity extends Activity {
     private volatile boolean audioRunning = false;
     private Thread audioThread;
     private long lastLevelUi = 0;
+    private int segSent = 0, segDone = 0, segFail = 0;
+    private volatile float dbgFloor = 0, dbgRms = 0;
     private String liveSrc = "";
     // 잠깐 끊긴 말을 한 문단으로 모아 두는 곳
     private String pending = "";     // 인식이 끝난 조각들
@@ -510,6 +512,7 @@ public class MainActivity extends Activity {
     private void startAudio() {
         if (!listening) return;
         audioRunning = true;
+        segSent = 0; segDone = 0; segFail = 0;
         audioThread = new Thread(this::recordLoop, "gemini-audio");
         audioThread.start();
         setStatus("듣는 중이에요 (Gemini 듣기 – 말이 끊기면 몇 초 뒤 자막이 나와요)");
@@ -554,11 +557,11 @@ public class MainActivity extends Activity {
         short[] buf = new short[frame];
         java.io.ByteArrayOutputStream seg = new java.io.ByteArrayOutputStream();
         java.util.ArrayDeque<byte[]> preroll = new java.util.ArrayDeque<>();
-        float floor = 200f;
+        float floor = 300f;
         boolean inSpeech = false;
         int silenceMs = 0, speechMs = 0, segMs = 0;
         int gap = Math.max(700, gapMs() / 2);           // 이만큼 조용하면 한 덩어리 끝
-        final int maxSeg = 20000;                        // 최대 20초마다 끊어서 보냄
+        final int maxSeg = 12000;                        // 최대 12초마다 끊어서 보냄
         long lastLive = 0;
 
         while (audioRunning) {
@@ -572,9 +575,13 @@ public class MainActivity extends Activity {
             double sum = 0;
             for (short v : buf) sum += (double) v * v;
             float rms = (float) Math.sqrt(sum / frame);
-            float thr = Math.max(floor * 2.5f, 250f);
+            // 주변 소음 크기: 조용해지면 빨리 내려가고, 시끄러우면 아주 천천히 올라감
+            // (회의 소리가 계속 나도 결국 '쉬는 순간'을 찾아낼 수 있게)
+            if (rms < floor) floor = floor * 0.8f + rms * 0.2f;
+            else floor += (rms - floor) * 0.004f;
+            float thr = Math.max(floor * 1.8f, 150f);
             boolean voiced = rms > thr;
-            if (!voiced) floor = floor * 0.97f + rms * 0.03f;   // 주변 소음 크기를 천천히 따라감
+            dbgFloor = floor; dbgRms = rms;
 
             byte[] bytes = toBytes(buf);
             long now = System.currentTimeMillis();
@@ -607,7 +614,7 @@ public class MainActivity extends Activity {
                 if (now - lastLive > 500) {
                     lastLive = now;
                     final int sec = segMs / 1000;
-                    ui.post(() -> { liveSrc = "🎙 듣는 중… " + sec + "초"; liveTr = ""; render(); });
+                    ui.post(() -> { liveSrc = "🎙 듣는 중… " + sec + "초"; liveTr = ""; render(); showAudioStatus(); });
                 }
                 if (silenceMs >= gap || segMs >= maxSeg) {
                     if (speechMs >= 400) emitSegment(seg.toByteArray());
@@ -645,12 +652,21 @@ public class MainActivity extends Activity {
         return out;
     }
 
+    private void showAudioStatus() {
+        if (System.currentTimeMillis() - lastFailAt < 8000) return;
+        setStatus("Gemini 듣기 · 보냄 " + segSent + " / 완료 " + segDone
+                + (segFail > 0 ? " / 실패 " + segFail : "")
+                + " · 소리 " + (int) dbgRms + " (기준 " + (int) Math.max(dbgFloor * 1.8f, 150f) + ")");
+    }
+
     private void emitSegment(byte[] pcm) {
         ui.post(() -> commitAudio(pcm));
     }
 
     /** 소리 덩어리 하나를 자막 자리로 만들고, Gemini 결과(원문+번역)로 바꿔 끼운다 */
     private void commitAudio(byte[] pcm) {
+        segSent++;
+        showAudioStatus();
         final Object marker = new Object();
         int ph = transcript.length();
         appendStyled("🎙 받아 적는 중…\n\n", Color.GRAY, textSize - 6, false);
@@ -679,6 +695,8 @@ public class MainActivity extends Activity {
                 if (a < 0 || b <= a) { render(); return; }
                 transcript.removeSpan(marker);
                 SpannableStringBuilder piece = new SpannableStringBuilder();
+                showAudioStatus();
+                if (fr == null) segFail++; else segDone++;
                 if (fr == null) {
                     lastFailAt = System.currentTimeMillis();
                     setStatus("Gemini 받아 적기 실패: " + shorten(fe));
@@ -748,7 +766,7 @@ public class MainActivity extends Activity {
                 .put("temperature", 0.2)
                 .put("responseMimeType", "application/json"));
 
-        String text = postGenerate(key, model, body, 30000);
+        String text = postGenerate(key, model, body, 20000);
         text = text.trim();
         if (text.startsWith("```")) {
             text = text.replaceAll("^```[a-zA-Z]*\\s*", "").replaceAll("```\\s*$", "").trim();
