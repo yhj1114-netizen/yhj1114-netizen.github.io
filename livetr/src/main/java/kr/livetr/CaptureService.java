@@ -27,17 +27,13 @@ public class CaptureService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        nm.createNotificationChannel(new NotificationChannel(CH, I18n.t("폰 소리 번역"), NotificationManager.IMPORTANCE_LOW));
-        PendingIntent open = PendingIntent.getActivity(this, 0,
-                new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
-        Notification n = new Notification.Builder(this, CH)
-                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setContentTitle(I18n.t("폰에서 나오는 소리를 번역 중"))
-                .setContentText(I18n.t("앱에서 '멈춤'을 누르면 끝나요"))
-                .setContentIntent(open)
-                .setOngoing(true)
-                .build();
+        if (intent != null && MicService.ACTION_STOP.equals(intent.getAction())) {
+            Runnable r = MicService.onStopRequested;
+            if (r != null) r.run();
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        Notification n = MicService.build(this, CaptureService.class);
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(2, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
         } else {

@@ -8,6 +8,8 @@ public final class I18n {
     public static volatile int lang = 0;
 
     private static final String[][] TABLE = {
+            {"실시간 번역 중", "Live translation running", "正在实时翻译", "リアルタイム翻訳中"},
+            {"소리를 듣고 번역하고 있어요. 누르면 앱으로 돌아가요.", "Listening and translating. Tap to return to the app.", "正在收听并翻译。点击返回应用。", "音声を聞いて翻訳しています。タップするとアプリに戻ります。"},
             {"번역 음성 켬", "Translated voice on", "已开启翻译语音", "翻訳音声オン"},
             {"번역 음성 끔", "Translated voice off", "已关闭翻译语音", "翻訳音声オフ"},
             {"\n번역 음성 (🔊 버튼으로 켜고 끄기)", "\nTranslated voice (turn on/off with 🔊)", "\n翻译语音（用 🔊 按钮开关）", "\n翻訳音声（🔊 ボタンでオン・オフ）"},

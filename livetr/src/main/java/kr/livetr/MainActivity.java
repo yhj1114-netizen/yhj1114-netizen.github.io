@@ -307,6 +307,7 @@ public class MainActivity extends Activity {
 
         setContentView(root);
         updateSettingsLabel();
+        MicService.onStopRequested = () -> ui.post(() -> { if (listening) stopAll(); });
         setStatus(prefs.getString("key", "").isEmpty()
                 ? I18n.t("⚙ 설정에서 Gemini API 키를 넣어 주세요")
                 : I18n.t("번역할 언어를 고르고 ▶ 시작을 눌러 주세요"));
@@ -346,6 +347,12 @@ public class MainActivity extends Activity {
             startActivityForResult(mpm.createScreenCaptureIntent(), 77);
             return;
         }
+        // 뒤로 넘기거나 화면을 꺼도 계속 듣도록 '번역 중' 알림 서비스 시작
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 11);
+        }
+        try { startForegroundService(new Intent(this, MicService.class)); } catch (Exception ignored) { }
         if ("bt".equals(srcMode())) {
             boolean ok = openBtMic();
             setStatus(ok ? I18n.t("블루투스 이어폰 마이크 연결됨 – 번역 서버 연결 중…") : I18n.t("블루투스 이어폰을 못 찾아서 폰 마이크로 들어요"));
@@ -391,6 +398,7 @@ public class MainActivity extends Activity {
         if (CaptureService.projection != null || "playback".equals(srcMode())) {
             stopService(new Intent(this, CaptureService.class));
         }
+        stopService(new Intent(this, MicService.class));
         closeParagraph();
         levelView.setText("");
         refreshStartLabels();
