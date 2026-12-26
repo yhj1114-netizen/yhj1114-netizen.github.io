@@ -212,9 +212,13 @@ public class MainActivity extends Activity {
         // 2줄: 시작 + 작은 버튼들
         LinearLayout row2 = new LinearLayout(this);
         row2.setOrientation(LinearLayout.HORIZONTAL);
+        row2.setBaselineAligned(false);   // 버튼 높이가 들쭉날쭉하지 않게
         startBtn = smallButton(I18n.t("▶ 시작"), v -> { if (listening) stopAll(); else startAll(); });
         startBtn.setTextSize(16);
-        row2.addView(startBtn, new LinearLayout.LayoutParams(0, dp(40), 2));
+        if (Build.VERSION.SDK_INT >= 26) {
+            startBtn.setAutoSizeTextTypeUniformWithConfiguration(10, 17, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+        }
+        row2.addView(startBtn, new LinearLayout.LayoutParams(0, dp(40), 1.7f));
         row2.addView(smallButton(I18n.t("가−"), v -> { textSize = Math.max(14, textSize - 2); saveSize(); rebuildStyles(); }),
                 new LinearLayout.LayoutParams(0, dp(40), 1));
         row2.addView(smallButton(I18n.t("가+"), v -> { textSize = Math.min(48, textSize + 2); saveSize(); rebuildStyles(); }),
@@ -252,6 +256,7 @@ public class MainActivity extends Activity {
         // 메뉴 접었을 때
         miniBar = new LinearLayout(this);
         miniBar.setOrientation(LinearLayout.HORIZONTAL);
+        miniBar.setBaselineAligned(false);
         miniStart = smallButton(I18n.t("▶ 시작"), v -> { if (listening) stopAll(); else startAll(); });
         miniStart.setTextSize(12);
         Button showMenu = smallButton(I18n.t("메뉴 ▾"), v -> setControlsVisible(true));
@@ -1222,7 +1227,12 @@ public class MainActivity extends Activity {
         btn.setMinimumHeight(0);
         btn.setMinWidth(0);
         btn.setMinimumWidth(0);
-        btn.setPadding(dp(6), 0, dp(6), 0);
+        btn.setPadding(dp(2), 0, dp(2), 0);
+        btn.setSingleLine(true);          // 글자가 두 줄로 꺾이지 않게
+        btn.setMaxLines(1);
+        if (Build.VERSION.SDK_INT >= 26) {  // 칸이 좁으면 글자를 자동으로 줄임
+            btn.setAutoSizeTextTypeUniformWithConfiguration(9, 15, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+        }
         btn.setOnClickListener(l);
         return btn;
     }
