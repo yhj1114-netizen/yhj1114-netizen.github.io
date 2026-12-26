@@ -132,6 +132,19 @@ public class MainActivity extends Activity {
     private volatile float lastRms = 0;
     private long gateUntil = 0;
 
+    // 번역 음성 (모델이 보내 주는 번역 목소리)
+    private volatile boolean voiceOn = false;
+    private volatile float voiceVol = 1f;
+    private AudioTrack player;
+    private int playerRate = 0;
+    private final java.util.concurrent.LinkedBlockingQueue<byte[]> playQ = new java.util.concurrent.LinkedBlockingQueue<>();
+    private Thread playThread;
+    private volatile boolean playRunning = false;
+    private volatile long lastVoiceAt = 0;
+    private boolean ducking = false;
+    private android.media.AudioFocusRequest focusReq;
+    private Button voiceBtn, miniVoice;
+
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -139,6 +152,8 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences("settings", MODE_PRIVATE);
         textSize = prefs.getInt("size", textSize);
         gain = prefs.getFloat("gain", 1f);
+        voiceOn = prefs.getBoolean("voiceOn", false);
+        voiceVol = prefs.getInt("voiceVol", 100) / 100f;
         gate = prefs.getInt("gate", 0);
         I18n.lang = prefs.getInt("uiLang", 0);
         setupIndex = prefs.getInt("setupIndex", 0);
@@ -209,6 +224,8 @@ public class MainActivity extends Activity {
                 new LinearLayout.LayoutParams(0, dp(40), 1));
         row2.addView(smallButton(I18n.t("넓게"), v -> setControlsVisible(false)),
                 new LinearLayout.LayoutParams(0, dp(40), 1));
+        voiceBtn = smallButton("🔇", v -> toggleVoice());
+        row2.addView(voiceBtn, new LinearLayout.LayoutParams(0, dp(40), 1));
         controls.addView(row2);
 
         // 3줄: 상태 + 입력 막대
@@ -240,6 +257,9 @@ public class MainActivity extends Activity {
         showMenu.setTextSize(12);
         miniBar.addView(miniStart, new LinearLayout.LayoutParams(0, dp(30), 1));
         miniBar.addView(showMenu, new LinearLayout.LayoutParams(0, dp(30), 1));
+        miniVoice = smallButton("🔇", v -> toggleVoice());
+        miniVoice.setTextSize(12);
+        miniBar.addView(miniVoice, new LinearLayout.LayoutParams(dp(56), dp(30)));
         miniBar.setVisibility(View.GONE);
         root.addView(miniBar);
 
@@ -357,6 +377,7 @@ public class MainActivity extends Activity {
     }
 
     private void stopAll() {
+        stopPlayer();
         listening = false;
         audioRunning = false;
         audioThread = null;
@@ -463,6 +484,21 @@ public class MainActivity extends Activity {
             }
             JSONObject sc = j.optJSONObject("serverContent");
             if (sc == null) return;
+            if (sc.optBoolean("interrupted", false)) playQ.clear();
+            JSONObject mt = sc.optJSONObject("modelTurn");
+            if (mt != null && voiceOn) {
+                org.json.JSONArray parts = mt.optJSONArray("parts");
+                if (parts != null) for (int i = 0; i < parts.length(); i++) {
+                    JSONObject inl = parts.getJSONObject(i).optJSONObject("inlineData");
+                    if (inl == null) continue;
+                    String mime = inl.optString("mimeType", "");
+                    if (!mime.startsWith("audio")) continue;
+                    int rate = 24000;
+                    int k = mime.indexOf("rate=");
+                    if (k >= 0) try { rate = Integer.parseInt(mime.substring(k + 5).replaceAll("[^0-9].*$", "")); } catch (Exception ignored) { }
+                    enqueueVoice(Base64.decode(inl.optString("data", ""), Base64.DEFAULT), rate);
+                }
+            }
             JSONObject in = sc.optJSONObject("inputTranscription");
             JSONObject out = sc.optJSONObject("outputTranscription");
             final String src = in != null ? in.optString("text", "") : "";
@@ -517,6 +553,112 @@ public class MainActivity extends Activity {
         }, 300);
     }
 
+    // ───────── 번역 음성 재생 ─────────
+
+    private void toggleVoice() {
+        voiceOn = !voiceOn;
+        prefs.edit().putBoolean("voiceOn", voiceOn).apply();
+        if (!voiceOn) stopPlayer();
+        refreshStartLabels();
+        setStatus(voiceOn ? I18n.t("번역 음성 켬") : I18n.t("번역 음성 끔"));
+    }
+
+    private void enqueueVoice(byte[] pcm, int rate) {
+        if (pcm == null || pcm.length == 0) return;
+        synchronized (this) {
+            if (player == null || playerRate != rate) createPlayer(rate);
+        }
+        playQ.offer(pcm);
+        lastVoiceAt = System.currentTimeMillis();
+        ui.post(this::duck);
+    }
+
+    /** 출력 장치 설정에 맞춰 번역 음성 재생기를 만든다 */
+    private void createPlayer(int rate) {
+        releasePlayerOnly();
+        boolean btMode = "bt".equals(srcMode());
+        String out = prefs.getString("outDev", "ear");
+        int usage;
+        AudioDeviceInfo pref = null;
+        if (btMode && "ear".equals(out)) {
+            usage = AudioAttributes.USAGE_VOICE_COMMUNICATION;   // 통화 모드 이어폰으로 (같은 이어폰)
+        } else {
+            usage = AudioAttributes.USAGE_ASSISTANT;             // 유튜브 소리 받기에 섞이지 않는 용도
+            for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+                int t = d.getType();
+                boolean ear = t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                        || t == AudioDeviceInfo.TYPE_WIRED_HEADSET || t == AudioDeviceInfo.TYPE_USB_HEADSET
+                        || (Build.VERSION.SDK_INT >= 31 && (t == AudioDeviceInfo.TYPE_BLE_HEADSET || t == AudioDeviceInfo.TYPE_BLE_SPEAKER));
+                if ("speaker".equals(out) ? t == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER : ear) { pref = d; break; }
+            }
+        }
+        int min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        AudioTrack t = new AudioTrack.Builder()
+                .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(usage)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build())
+                .setAudioFormat(new AudioFormat.Builder()
+                        .setSampleRate(rate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .build())
+                .setBufferSizeInBytes(Math.max(min, rate) * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build();
+        if (pref != null) t.setPreferredDevice(pref);
+        t.setVolume(voiceVol);
+        t.play();
+        player = t;
+        playerRate = rate;
+        if (!playRunning) {
+            playRunning = true;
+            playThread = new Thread(() -> {
+                while (playRunning) {
+                    try {
+                        byte[] b = playQ.poll(200, java.util.concurrent.TimeUnit.MILLISECONDS);
+                        AudioTrack p = player;
+                        if (b != null && p != null) p.write(b, 0, b.length);
+                    } catch (Exception ignored) { }
+                }
+            }, "voice-play");
+            playThread.start();
+        }
+    }
+
+    private synchronized void releasePlayerOnly() {
+        AudioTrack p = player;
+        player = null;
+        playerRate = 0;
+        if (p != null) {
+            try { p.pause(); p.flush(); p.stop(); } catch (Exception ignored) { }
+            p.release();
+        }
+    }
+
+    private void stopPlayer() {
+        playRunning = false;
+        playQ.clear();
+        releasePlayerOnly();
+        unduck();
+    }
+
+    /** 번역 음성이 나오는 동안 다른 앱 소리(유튜브 등)를 잠깐 줄임 */
+    private void duck() {
+        if (ducking || !prefs.getBoolean("duck", true)) return;
+        focusReq = new android.media.AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                .build();
+        ducking = am.requestAudioFocus(focusReq) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+    }
+
+    private void unduck() {
+        if (focusReq != null) try { am.abandonAudioFocusRequest(focusReq); } catch (Exception ignored) { }
+        ducking = false;
+    }
+
     // ───────── 소리 받기 ─────────
 
     private void startAudio() {
@@ -539,6 +681,7 @@ public class MainActivity extends Activity {
                         .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                         .addMatchingUsage(AudioAttributes.USAGE_GAME)
                         .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                        .excludeUid(android.os.Process.myUid())   // 우리 앱의 번역 음성은 다시 받지 않음
                         .build();
                 rec = new AudioRecord.Builder()
                         .setAudioFormat(new AudioFormat.Builder()
@@ -681,6 +824,7 @@ public class MainActivity extends Activity {
                 closeParagraph();
                 render();
             }
+            if (ducking && System.currentTimeMillis() - lastVoiceAt > 1500) unduck();
             if (!follow && !touching && System.currentTimeMillis() - lastTouch > RESUME_MS) {
                 follow = true;
                 jumpBtn.setVisibility(View.GONE);
@@ -947,6 +1091,47 @@ public class MainActivity extends Activity {
         box.addView(resetBtn);
 
 
+        // 번역 음성
+        TextView vLabel = new TextView(this);
+        vLabel.setText(I18n.t("\n번역 음성 (🔊 버튼으로 켜고 끄기)"));
+        box.addView(vLabel);
+        RadioGroup oRg = new RadioGroup(this);
+        RadioButton oEar = new RadioButton(this);
+        oEar.setText(I18n.t("이어폰으로 듣기"));
+        oEar.setId(601);
+        RadioButton oSpk = new RadioButton(this);
+        oSpk.setText(I18n.t("휴대폰 스피커로 듣기"));
+        oSpk.setId(602);
+        oRg.addView(oEar);
+        oRg.addView(oSpk);
+        oRg.check("speaker".equals(prefs.getString("outDev", "ear")) ? 602 : 601);
+        box.addView(oRg);
+        TextView volLabel = new TextView(this);
+        box.addView(volLabel);
+        android.widget.SeekBar volBar = new android.widget.SeekBar(this);
+        volBar.setMax(100);
+        volBar.setProgress(Math.round(voiceVol * 100));
+        volLabel.setText(I18n.t("번역 음성 크기: ") + volBar.getProgress() + "%");
+        volBar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(android.widget.SeekBar b, int v, boolean u) {
+                volLabel.setText(I18n.t("번역 음성 크기: ") + v + "%");
+                voiceVol = v / 100f;
+                AudioTrack p = player;
+                if (p != null) p.setVolume(voiceVol);
+            }
+            public void onStartTrackingTouch(android.widget.SeekBar b) { }
+            public void onStopTrackingTouch(android.widget.SeekBar b) { }
+        });
+        box.addView(volBar);
+        android.widget.CheckBox duckBox = new android.widget.CheckBox(this);
+        duckBox.setText(I18n.t("번역 음성이 나올 때 다른 소리(유튜브 등) 줄이기"));
+        duckBox.setChecked(prefs.getBoolean("duck", true));
+        box.addView(duckBox);
+        TextView vHelp = new TextView(this);
+        vHelp.setTextSize(12);
+        vHelp.setText(I18n.t("폰 마이크로 들으면서 휴대폰 스피커로 내보내면, 번역 음성이 다시 마이크로 들어가 원문 자막에 섞일 수 있어요."));
+        box.addView(vHelp);
+
         // 앱 언어
         TextView aLabel = new TextView(this);
         aLabel.setText(I18n.t("\n앱 언어"));
@@ -988,6 +1173,11 @@ public class MainActivity extends Activity {
                     e.putInt("gate", gate);
                     int newLang = Math.max(0, langRg.getCheckedRadioButtonId() - 500);
                     e.putInt("uiLang", newLang);
+                    String newOut = oRg.getCheckedRadioButtonId() == 602 ? "speaker" : "ear";
+                    if (!newOut.equals(prefs.getString("outDev", "ear"))) releasePlayerOnly();   // 다음 음성부터 새 출력으로
+                    e.putString("outDev", newOut);
+                    e.putInt("voiceVol", Math.round(voiceVol * 100));
+                    e.putBoolean("duck", duckBox.isChecked());
                     e.apply();
                     if (newLang != I18n.lang) {           // 앱 언어가 바뀌면 화면을 새로 그림
                         I18n.lang = newLang;
@@ -1037,6 +1227,8 @@ public class MainActivity extends Activity {
     private void refreshStartLabels() {
         startBtn.setText(listening ? I18n.t("■ 멈춤") : I18n.t("▶ 시작"));
         miniStart.setText(listening ? I18n.t("■ 멈춤") : I18n.t("▶ 시작"));
+        if (voiceBtn != null) voiceBtn.setText(voiceOn ? "🔊" : "🔇");
+        if (miniVoice != null) miniVoice.setText(voiceOn ? "🔊" : "🔇");
     }
 
     private void saveSize() { prefs.edit().putInt("size", textSize).apply(); }

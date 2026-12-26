@@ -8,6 +8,14 @@ public final class I18n {
     public static volatile int lang = 0;
 
     private static final String[][] TABLE = {
+            {"번역 음성 켬", "Translated voice on", "已开启翻译语音", "翻訳音声オン"},
+            {"번역 음성 끔", "Translated voice off", "已关闭翻译语音", "翻訳音声オフ"},
+            {"\n번역 음성 (🔊 버튼으로 켜고 끄기)", "\nTranslated voice (turn on/off with 🔊)", "\n翻译语音（用 🔊 按钮开关）", "\n翻訳音声（🔊 ボタンでオン・オフ）"},
+            {"이어폰으로 듣기", "Play through earbuds", "用耳机收听", "イヤホンで聞く"},
+            {"휴대폰 스피커로 듣기", "Play through phone speaker", "用手机扬声器收听", "本体のスピーカーで聞く"},
+            {"번역 음성 크기: ", "Voice volume: ", "翻译语音音量：", "翻訳音声の音量："},
+            {"번역 음성이 나올 때 다른 소리(유튜브 등) 줄이기", "Lower other sounds (YouTube, etc.) while the voice plays", "播放翻译语音时降低其他声音（YouTube 等）", "翻訳音声の再生中は他の音（YouTube など）を小さくする"},
+            {"폰 마이크로 들으면서 휴대폰 스피커로 내보내면, 번역 음성이 다시 마이크로 들어가 원문 자막에 섞일 수 있어요.", "With the phone mic and phone speaker together, the translated voice can be picked up again and mixed into the original captions.", "同时使用手机麦克风和手机扬声器时，翻译语音可能被麦克风再次收到，混入原文字幕。", "本体のマイクとスピーカーを一緒に使うと、翻訳音声がまたマイクに入り、原文の字幕に混ざることがあります。"},
             {"소리 설정 초기화", "Reset audio settings", "重置声音设置", "音声設定をリセット"},
             {"입력 언어가 바뀌어서 멈췄어요. 다시 시작을 눌러 주세요.", "Input language changed, so translation stopped. Tap Start again.", "输入语言已更改，已停止。请再次点击开始。", "入力言語が変わったので停止しました。もう一度開始を押してください。"},
             {"번역 언어가 바뀌어서 멈췄어요. 다시 시작을 눌러 주세요.", "Translation language changed, so translation stopped. Tap Start again.", "翻译语言已更改，已停止。请再次点击开始。", "翻訳言語が変わったので停止しました。もう一度開始を押してください。"},
