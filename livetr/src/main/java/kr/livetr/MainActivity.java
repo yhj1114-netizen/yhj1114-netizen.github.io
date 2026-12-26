@@ -146,6 +146,19 @@ public class MainActivity extends Activity {
     private android.media.AudioFocusRequest focusReq;
     private Button voiceBtn, miniVoice;
 
+    // 작은 창(PIP)
+    private TextView pipView;
+    private boolean inPip = false;
+    private final java.util.ArrayList<String> recentTr = new java.util.ArrayList<>();
+    private static final String PIP_STOP = "kr.livetr.PIP_STOP";
+    private static final String PIP_VOICE = "kr.livetr.PIP_VOICE";
+    private final android.content.BroadcastReceiver pipReceiver = new android.content.BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent i) {
+            if (PIP_STOP.equals(i.getAction())) { if (listening) stopAll(); }
+            else if (PIP_VOICE.equals(i.getAction())) toggleVoice();
+        }
+    };
+
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -289,6 +302,14 @@ public class MainActivity extends Activity {
         jp.setMargins(0, 0, dp(8), dp(8));
         jumpBtn.setVisibility(View.GONE);
         frame.addView(jumpBtn, jp);
+        pipView = new TextView(this);
+        pipView.setTextColor(Color.WHITE);
+        pipView.setTypeface(Typeface.DEFAULT_BOLD);
+        pipView.setTextSize(15);
+        pipView.setGravity(Gravity.BOTTOM);
+        pipView.setPadding(dp(6), dp(4), dp(6), dp(4));
+        pipView.setVisibility(View.GONE);
+        frame.addView(pipView, new FrameLayout.LayoutParams(-1, -1));
         root.addView(frame, new LinearLayout.LayoutParams(-1, 0, 1));
 
         // 손가락으로 직접 위로 올렸을 때만 따라가기를 멈춤 (자막이 정리되며 화면 높이가 바뀌는 건 무시)
@@ -313,6 +334,11 @@ public class MainActivity extends Activity {
         setContentView(root);
         updateSettingsLabel();
         MicService.onStopRequested = () -> ui.post(() -> { if (listening) stopAll(); });
+        android.content.IntentFilter pf = new android.content.IntentFilter();
+        pf.addAction(PIP_STOP);
+        pf.addAction(PIP_VOICE);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(pipReceiver, pf, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(pipReceiver, pf);
         setStatus(prefs.getString("key", "").isEmpty()
                 ? I18n.t("⚙ 설정에서 Gemini API 키를 넣어 주세요")
                 : I18n.t("번역할 언어를 고르고 ▶ 시작을 눌러 주세요"));
@@ -414,7 +440,69 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         stopAll();
+        try { unregisterReceiver(pipReceiver); } catch (Exception ignored) { }
         super.onDestroy();
+    }
+
+    // ───────── 작은 창(PIP) ─────────
+
+    private android.app.PictureInPictureParams pipParams() {
+        java.util.ArrayList<android.app.RemoteAction> acts = new java.util.ArrayList<>();
+        acts.add(new android.app.RemoteAction(
+                android.graphics.drawable.Icon.createWithResource(this, android.R.drawable.ic_media_pause),
+                I18n.t("■ 멈춤"), I18n.t("■ 멈춤"),
+                android.app.PendingIntent.getBroadcast(this, 21, new Intent(PIP_STOP).setPackage(getPackageName()),
+                        android.app.PendingIntent.FLAG_IMMUTABLE)));
+        acts.add(new android.app.RemoteAction(
+                android.graphics.drawable.Icon.createWithResource(this,
+                        voiceOn ? android.R.drawable.ic_lock_silent_mode_off : android.R.drawable.ic_lock_silent_mode),
+                voiceOn ? "🔊" : "🔇", I18n.t(voiceOn ? "번역 음성 켬" : "번역 음성 끔"),
+                android.app.PendingIntent.getBroadcast(this, 22, new Intent(PIP_VOICE).setPackage(getPackageName()),
+                        android.app.PendingIntent.FLAG_IMMUTABLE)));
+        android.app.PictureInPictureParams.Builder b = new android.app.PictureInPictureParams.Builder()
+                .setAspectRatio(new android.util.Rational(2, 1))
+                .setActions(acts);
+        if (Build.VERSION.SDK_INT >= 31) {
+            b.setAutoEnterEnabled(listening);      // 번역 중일 때만 나가면 자동으로 작은 창
+            b.setSeamlessResizeEnabled(false);
+        }
+        return b.build();
+    }
+
+    private void updatePip() {
+        try { setPictureInPictureParams(pipParams()); } catch (Exception ignored) { }
+    }
+
+    @Override
+    protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        if (listening && Build.VERSION.SDK_INT < 31) {
+            try { enterPictureInPictureMode(pipParams()); } catch (Exception ignored) { }
+        }
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean isInPip, android.content.res.Configuration cfg) {
+        super.onPictureInPictureModeChanged(isInPip, cfg);
+        inPip = isInPip;
+        controls.setVisibility(isInPip ? View.GONE : View.VISIBLE);
+        miniBar.setVisibility(View.GONE);
+        scroll.setVisibility(isInPip ? View.GONE : View.VISIBLE);
+        jumpBtn.setVisibility(View.GONE);
+        pipView.setVisibility(isInPip ? View.VISIBLE : View.GONE);
+        if (!isInPip) { follow = true; scrollToEnd(); }
+        render();
+    }
+
+    /** 작은 창에는 번역만 크게, 최근 1~2문장 + 지금 말하는 중인 문장 */
+    private void renderPip() {
+        StringBuilder sb = new StringBuilder();
+        String live = curTr.toString().trim();
+        int from = Math.max(0, recentTr.size() - (live.isEmpty() ? 2 : 1));
+        for (int i = from; i < recentTr.size(); i++) sb.append(recentTr.get(i)).append("\n");
+        sb.append(live);
+        String text = sb.toString().trim();
+        pipView.setText(text.isEmpty() ? (listening ? "…" : I18n.t("멈췄어요")) : text);
     }
 
     // ───────── 번역 서버 (Gemini Live Translate) ─────────
@@ -854,6 +942,10 @@ public class MainActivity extends Activity {
         curSrc.setLength(0);
         curTr.setLength(0);
         if (s.isEmpty() && t.isEmpty()) return;
+        if (!t.isEmpty()) {
+            recentTr.add(t);
+            while (recentTr.size() > 3) recentTr.remove(0);
+        }
         log.append("[").append(new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.KOREA)
                 .format(new java.util.Date())).append("]\n");
         if (!s.isEmpty()) log.append(s).append("\n");
@@ -886,6 +978,7 @@ public class MainActivity extends Activity {
     }
 
     private void render() {
+        if (inPip) { renderPip(); return; }
         transcriptView.setText(transcript);
         SpannableStringBuilder live = new SpannableStringBuilder();
         String s = curSrc.toString().trim(), t = curTr.toString().trim();
@@ -1248,6 +1341,7 @@ public class MainActivity extends Activity {
         miniStart.setText(listening ? I18n.t("■ 멈춤") : I18n.t("▶ 시작"));
         if (voiceBtn != null) voiceBtn.setText(voiceOn ? "🔊" : "🔇");
         if (miniVoice != null) miniVoice.setText(voiceOn ? "🔊" : "🔇");
+        updatePip();
     }
 
     private void saveSize() { prefs.edit().putInt("size", textSize).apply(); }
